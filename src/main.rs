@@ -286,7 +286,8 @@ impl App {
                 |v| v.as_ptr(),
             );
             unsafe { SetWindowTextW(self.hwnd, ptr) };
-            self.status_w.set(dyn_title);
+            let cur = self.status_w.take();
+            self.status_w.set(cur.or(dyn_title));
         } else {
             let title_ptr = match phase {
                 Phase::Generating => {
@@ -519,7 +520,15 @@ impl App {
         if let Some(h) = self.worker.take() {
             let _ = h.join();
         }
-        unsafe { DestroyWindow(self.hwnd) };
+        if self.phase.get() == Phase::Closing {
+            unsafe { DestroyWindow(self.hwnd) };
+        } else {
+            self.ready.set(false);
+            self.phase.set(Phase::Idle);
+            self.status_w.set(None);
+            self.cancel.set(None);
+            self.apply_ui();
+        }
     }
 }
 impl Drop for App {

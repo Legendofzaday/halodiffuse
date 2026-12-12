@@ -1,8 +1,8 @@
 use crate::engine::{
-    ADALN_DIM, CONTEXT_REFINER_LAYERS, MAIN_LAYERS, MODEL_DIM, MODEL_FFN_DIM, MODEL_HEAD_DIM,
-    MODEL_QKV_DIM, NOISE_REFINER_LAYERS, PATCH_DIM, TEXT_ATTN_OUT_DIM, TEXT_DIM, TEXT_FFN_DIM,
-    TEXT_HEAD_DIM, TEXT_HEADS, TEXT_KV_HEADS, TEXT_LAYERS, TEXT_PAD_ID, TEXT_QKV_DIM, TEXT_TOKENS,
-    TIME_EMB_DIM, TIME_HID_DIM, WEIGHT_FILES,
+    ADALN_DIM, BFP16_BLOCK, BFP16_BLOCK_BYTES, CONTEXT_REFINER_LAYERS, MAIN_LAYERS, MODEL_DIM,
+    MODEL_FFN_DIM, MODEL_HEAD_DIM, MODEL_QKV_DIM, NOISE_REFINER_LAYERS, PATCH_DIM, SPLIT_FFN_N,
+    SPLIT_MODEL_N, TEXT_ATTN_OUT_DIM, TEXT_DIM, TEXT_FFN_DIM, TEXT_HEAD_DIM, TEXT_LAYERS,
+    TEXT_QKV_DIM, TIME_EMB_DIM, TIME_HID_DIM, WEIGHT_FILES, bfp16_bytes,
 };
 use hf_hub::HFClientSync;
 use rayon::prelude::*;
@@ -14,11 +14,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 const REPO_OWNER: &str = "Tongyi-MAI";
 const REPO_NAME: &str = "Z-Image-Turbo";
-const PERM_N: [usize; 16] = [0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15];
-const CALIB_PREFIX: [usize; 26] = [
-    151_644, 872, 198, 8251, 11, 264, 10_765, 315, 264, 11_202, 3691, 304, 6633, 1189, 11, 6399,
-    10_300, 11, 825, 323, 825, 151_645, 198, 151_644, 77_091, 198,
-];
 type PackedMap = BTreeMap<String, (Dtype, Vec<usize>, Vec<u8>)>;
 const fn f32_to_bf16(v: f32) -> u16 {
     let bits = v.to_bits();
@@ -27,45 +22,6 @@ const fn f32_to_bf16(v: f32) -> u16 {
     }
     let lsb = (bits >> 16) & 1;
     (bits.wrapping_add(0x7FFF + lsb) >> 16) as u16
-}
-const fn f32_to_f16(v: f32) -> u16 {
-    let bits = v.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xFF) as i32;
-    let frac = bits & 0x007F_FFFF;
-    if exp == 0xFF {
-        return sign | 0x7C00 | if frac != 0 { 0x0200 } else { 0 };
-    }
-    let unbiased = exp - 127;
-    if unbiased > 15 {
-        return sign | 0x7BFF;
-    }
-    if unbiased >= -14 {
-        let h_exp = ((unbiased + 15) as u32) << 10;
-        let h_frac = frac >> 13;
-        let rem = frac & 0x1FFF;
-        let round = if rem > 0x1000 || (rem == 0x1000 && (h_frac & 1) != 0) {
-            1
-        } else {
-            0
-        };
-        let res = (h_exp | h_frac) + round;
-        return sign | if res >= 0x7C00 { 0x7BFF } else { res as u16 };
-    }
-    if unbiased >= -24 {
-        let shift = (-14 - unbiased) as u32;
-        let sig = frac | 0x0080_0000;
-        let h_frac = sig >> (shift + 13);
-        let half = 1u32 << (shift + 12);
-        let rem = sig & ((half << 1) - 1);
-        let round = if rem > half || (rem == half && (h_frac & 1) != 0) {
-            1
-        } else {
-            0
-        };
-        return sign | ((h_frac + round) as u16);
-    }
-    sign
 }
 const fn f16_to_f32(bits: u16) -> f32 {
     let sign = ((bits & 0x8000) as u32) << 16;
@@ -88,47 +44,62 @@ const fn f16_to_f32(bits: u16) -> f32 {
     }
     f32::from_bits(sign | ((exp + (127 - 15)) << 23) | (frac << 13))
 }
-const fn quant_f16_f32(v: f32) -> f32 {
-    f16_to_f32(f32_to_f16(v))
-}
-struct RawFile<'a> {
-    st: SafeTensors<'a>,
-}
-impl<'a> RawFile<'a> {
-    fn from_bytes(bytes: &'a [u8]) -> Option<Self> {
-        SafeTensors::deserialize(bytes).ok().map(|st| Self { st })
+fn pack_bfp16_block8(vals: &[f32; BFP16_BLOCK], dst: &mut [u8]) {
+    let mut max_exp = 0u8;
+    let mut max_abs = 0.0f32;
+    for &v in vals {
+        if v.is_finite() && v != 0.0 {
+            let e = ((v.to_bits() >> 23) & 0xFF) as u8;
+            if e > max_exp {
+                max_exp = e;
+            }
+            let a = v.abs();
+            if a > max_abs {
+                max_abs = a;
+            }
+        }
     }
-    fn has(&self, key: &str) -> bool {
-        self.st.tensor(key).is_ok()
+    if max_exp == 0 {
+        dst[..BFP16_BLOCK_BYTES].fill(0);
+        return;
     }
-    fn read_f32(&self, key: &str) -> (Vec<usize>, Vec<f32>) {
-        decode_view(key, &self.st.tensor(key).unwrap())
+    let mut shared_exp = max_exp;
+    let mut scale = 2.0f32.powi(133 - shared_exp as i32);
+    if max_abs * scale >= 127.5 && shared_exp < 254 {
+        shared_exp += 1;
+        scale *= 0.5;
     }
-}
-struct RawSet<'a> {
-    shards: Vec<SafeTensors<'a>>,
-}
-impl<'a> RawSet<'a> {
-    fn from_buffers(buffers: &'a [Vec<u8>]) -> Option<Self> {
-        let shards = buffers
-            .iter()
-            .map(|b| SafeTensors::deserialize(b).ok())
-            .collect::<Option<Vec<_>>>()?;
-        Some(Self { shards })
-    }
-    fn has(&self, key: &str) -> bool {
-        self.shards.iter().any(|st| st.tensor(key).is_ok())
-    }
-    fn read_f32(&self, key: &str) -> (Vec<usize>, Vec<f32>) {
-        let view = self
-            .shards
-            .iter()
-            .find_map(|st| st.tensor(key).ok())
-            .unwrap_or_else(|| panic!("missing tensor: {key}"));
-        decode_view(key, &view)
+    dst[0] = shared_exp;
+    for (j, &v) in vals.iter().enumerate() {
+        let q = (v * scale).round_ties_even().clamp(-128.0, 127.0) as i8;
+        dst[1 + j] = q as u8;
     }
 }
-fn decode_view(key: &str, view: &TensorView<'_>) -> (Vec<usize>, Vec<f32>) {
+fn f32_to_bfp16_ebs8(vals: &[f32]) -> Option<Vec<u8>> {
+    if !vals.len().is_multiple_of(BFP16_BLOCK) {
+        return None;
+    }
+    let mut out = vec![0u8; bfp16_bytes(vals.len())];
+    out.par_chunks_exact_mut(BFP16_BLOCK_BYTES)
+        .zip(vals.par_chunks_exact(BFP16_BLOCK))
+        .for_each(|(dst, src)| {
+            let block: [f32; BFP16_BLOCK] = src.try_into().unwrap();
+            pack_bfp16_block8(&block, dst);
+        });
+    Some(out)
+}
+fn f32_to_bf16_bytes(vals: &[f32]) -> Vec<u8> {
+    let mut out = vec![0u8; vals.len() * 2];
+    out.par_chunks_exact_mut(2)
+        .zip(vals.par_iter())
+        .for_each(|(dst, &v)| {
+            let b = f32_to_bf16(v).to_le_bytes();
+            dst[0] = b[0];
+            dst[1] = b[1];
+        });
+    out
+}
+fn decode_f32(view: &TensorView<'_>) -> Option<(Vec<usize>, Vec<f32>)> {
     let shape = view.shape().to_vec();
     let raw = view.data();
     let vals = match view.dtype() {
@@ -144,92 +115,125 @@ fn decode_view(key: &str, view: &TensorView<'_>) -> (Vec<usize>, Vec<f32>) {
             .par_chunks_exact(2)
             .map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16))
             .collect(),
-        other => panic!("unsupported dtype {other:?} for {key}"),
+        _ => return None,
     };
-    (shape, vals)
+    Some((shape, vals))
 }
-fn f32_to_f16_bytes(vals: &[f32]) -> Vec<u8> {
-    let mut out = vec![0u8; vals.len() * 2];
-    out.par_chunks_exact_mut(2)
-        .zip(vals.par_iter())
-        .for_each(|(dst, &v)| {
-            let bytes = f32_to_f16(v.clamp(-65504.0, 65504.0)).to_le_bytes();
-            dst[0] = bytes[0];
-            dst[1] = bytes[1];
-        });
-    out
+fn decode_bf16_bytes(view: &TensorView<'_>) -> Option<(Vec<usize>, Vec<u8>)> {
+    let shape = view.shape().to_vec();
+    if view.dtype() == Dtype::BF16 {
+        return Some((shape, view.data().to_vec()));
+    }
+    let (_, vals) = decode_f32(view)?;
+    Some((shape, f32_to_bf16_bytes(&vals)))
 }
-fn f32_to_bf16_bytes(vals: &[f32]) -> Vec<u8> {
-    let mut out = vec![0u8; vals.len() * 2];
-    out.par_chunks_exact_mut(2)
-        .zip(vals.par_iter())
-        .for_each(|(dst, &v)| {
-            let bytes = f32_to_bf16(v).to_le_bytes();
-            dst[0] = bytes[0];
-            dst[1] = bytes[1];
-        });
-    out
+struct RawFile<'a>(SafeTensors<'a>);
+impl<'a> RawFile<'a> {
+    fn from_bytes(bytes: &'a [u8]) -> Option<Self> {
+        SafeTensors::deserialize(bytes).ok().map(Self)
+    }
+    fn has(&self, key: &str) -> bool {
+        self.0.tensor(key).is_ok()
+    }
+    fn find(&self, prefixes: &[&str], suffix: &str) -> Option<TensorView<'a>> {
+        prefixes
+            .iter()
+            .find_map(|p| self.0.tensor(&format!("{p}{suffix}")).ok())
+    }
 }
-fn insert_f16(out: &mut PackedMap, key: impl Into<String>, shape: Vec<usize>, vals: &[f32]) {
-    out.insert(key.into(), (Dtype::F16, shape, f32_to_f16_bytes(vals)));
-}
-fn insert_bf16(out: &mut PackedMap, key: impl Into<String>, shape: Vec<usize>, vals: &[f32]) {
-    out.insert(key.into(), (Dtype::BF16, shape, f32_to_bf16_bytes(vals)));
-}
-fn transpose_2d(src: &[f32], rows: usize, cols: usize) -> Vec<f32> {
-    let mut dst = vec![0.0f32; rows * cols];
-    dst.par_chunks_exact_mut(rows)
-        .enumerate()
-        .for_each(|(c, dst_row)| {
-            for r in 0..rows {
-                dst_row[r] = src[r * cols + c];
-            }
-        });
-    dst
-}
-fn pack_b_tiles_16x16(b_logical: &[f32], k: usize, n: usize) -> Vec<u8> {
-    assert!(k.is_multiple_of(16) && n.is_multiple_of(16));
-    let nt_max = n / 16;
-    let mut packed = vec![0u8; k * n * 2];
-    let kt_stride = 16 * nt_max * 16 * 2;
-    packed
-        .par_chunks_exact_mut(kt_stride)
-        .enumerate()
-        .for_each(|(kt, kt_slice)| {
-            for (n_in, &nc) in PERM_N.iter().enumerate() {
-                for nt in 0..nt_max {
-                    let col = nt * 16 + nc;
-                    let dst_base = (n_in * nt_max + nt) * 16 * 2;
-                    for kr in 0..16 {
-                        let row = kt * 16 + kr;
-                        let bytes = f32_to_f16(b_logical[row * n + col].clamp(-65504.0, 65504.0))
-                            .to_le_bytes();
-                        kt_slice[dst_base + kr * 2] = bytes[0];
-                        kt_slice[dst_base + kr * 2 + 1] = bytes[1];
-                    }
+struct RawSet<'a>(Vec<SafeTensors<'a>>);
+impl<'a> RawSet<'a> {
+    fn from_buffers(buffers: &'a [Vec<u8>]) -> Option<Self> {
+        buffers
+            .iter()
+            .map(|b| SafeTensors::deserialize(b).ok())
+            .collect::<Option<Vec<_>>>()
+            .map(Self)
+    }
+    fn find(&self, prefixes: &[&str], suffix: &str) -> Option<TensorView<'a>> {
+        for p in prefixes {
+            let key = format!("{p}{suffix}");
+            for st in &self.0 {
+                if let Ok(v) = st.tensor(&key) {
+                    return Some(v);
                 }
             }
-        });
-    packed
+        }
+        None
+    }
 }
-fn insert_packed_nk(out: &mut PackedMap, key: impl Into<String>, w_nk: &[f32], k: usize, n: usize) {
-    let w_kn = transpose_2d(w_nk, n, k);
+fn slice_rows_bytes(src: &[u8], row_bytes: usize, start: usize, len: usize) -> Vec<u8> {
+    src[start * row_bytes..(start + len) * row_bytes].to_vec()
+}
+fn slice_cols_bytes(
+    src: &[u8],
+    rows: usize,
+    total_cols: usize,
+    start: usize,
+    len: usize,
+    elem_bytes: usize,
+) -> Vec<u8> {
+    let src_stride = total_cols * elem_bytes;
+    let dst_stride = len * elem_bytes;
+    let col_off = start * elem_bytes;
+    let mut out = vec![0u8; rows * dst_stride];
+    out.par_chunks_exact_mut(dst_stride)
+        .enumerate()
+        .for_each(|(r, dst_row)| {
+            let s = r * src_stride + col_off;
+            dst_row.copy_from_slice(&src[s..s + dst_stride]);
+        });
+    out
+}
+fn slice_cols_f32(
+    src: &[f32],
+    rows: usize,
+    total_cols: usize,
+    start: usize,
+    len: usize,
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; rows * len];
+    out.par_chunks_exact_mut(len)
+        .enumerate()
+        .for_each(|(r, dst_row)| {
+            let s = r * total_cols + start;
+            dst_row.copy_from_slice(&src[s..s + len]);
+        });
+    out
+}
+fn insert_bf16_raw(out: &mut PackedMap, key: impl Into<String>, shape: Vec<usize>, bytes: Vec<u8>) {
+    out.insert(key.into(), (Dtype::BF16, shape, bytes));
+}
+fn insert_bf16_f32(out: &mut PackedMap, key: impl Into<String>, shape: Vec<usize>, vals: &[f32]) {
+    out.insert(key.into(), (Dtype::BF16, shape, f32_to_bf16_bytes(vals)));
+}
+fn insert_bfp16_f32(
+    out: &mut PackedMap,
+    key: impl Into<String>,
+    rows: usize,
+    cols: usize,
+    vals: &[f32],
+) -> Option<()> {
+    let bytes = f32_to_bfp16_ebs8(vals)?;
     out.insert(
         key.into(),
-        (Dtype::F16, vec![k, n], pack_b_tiles_16x16(&w_kn, k, n)),
+        (Dtype::U8, vec![rows, bfp16_bytes(cols)], bytes),
     );
+    Some(())
 }
 fn save_packed(out: &PackedMap, path: &Path) -> bool {
     let tmp = path.with_extension("safetensors.tmp");
-    let views: Vec<(&str, TensorView<'_>)> = out
+    let Some(views): Option<Vec<(&str, TensorView<'_>)>> = out
         .iter()
         .map(|(k, (dtype, shape, bytes))| {
-            (
-                k.as_str(),
-                TensorView::new(*dtype, shape.clone(), bytes).unwrap(),
-            )
+            TensorView::new(*dtype, shape.clone(), bytes)
+                .ok()
+                .map(|v| (k.as_str(), v))
         })
-        .collect();
+        .collect()
+    else {
+        return false;
+    };
     if serialize_to_file(views, None, &tmp).is_err() {
         let _ = remove_file(&tmp);
         return false;
@@ -238,160 +242,6 @@ fn save_packed(out: &PackedMap, path: &Path) -> bool {
         let _ = remove_file(path);
     }
     rename(&tmp, path).is_ok()
-}
-fn find_key(raw: &RawFile<'_>, prefixes: &[&str], suffix: &str) -> String {
-    prefixes
-        .iter()
-        .map(|p| format!("{p}{suffix}"))
-        .find(|cand| raw.has(cand))
-        .unwrap_or_else(|| panic!("missing tensor: {suffix}"))
-}
-fn find_key_set(raw: &RawSet<'_>, prefixes: &[&str], suffix: &str) -> String {
-    prefixes
-        .iter()
-        .map(|p| format!("{p}{suffix}"))
-        .find(|cand| raw.has(cand))
-        .unwrap_or_else(|| panic!("missing tensor: {suffix}"))
-}
-fn rmsnorm_f16_sim(x: &[f32], gamma: &[f32], rows: usize, cols: usize) -> Vec<f32> {
-    let mut out = vec![0.0f32; rows * cols];
-    out.par_chunks_exact_mut(cols)
-        .zip(x.par_chunks_exact(cols))
-        .for_each(|(out_row, row)| {
-            let sq_sum: f32 = row.iter().map(|&v| v * v).sum();
-            let rstd = 1.0 / (sq_sum / cols as f32 + 1e-6).sqrt();
-            for c in 0..cols {
-                out_row[c] = quant_f16_f32(row[c] * rstd * gamma[c]);
-            }
-        });
-    out
-}
-fn matmul_nt_f32(a: &[f32], b_nk: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
-    let mut out = vec![0.0f32; m * n];
-    out.par_chunks_mut(n).enumerate().for_each(|(i, out_row)| {
-        let a_row = &a[i * k..(i + 1) * k];
-        for j in 0..n {
-            let b_row = &b_nk[j * k..(j + 1) * k];
-            let mut sum = 0.0f32;
-            for l in 0..k {
-                sum += a_row[l] * b_row[l];
-            }
-            out_row[j] = sum;
-        }
-    });
-    out
-}
-fn rms_gain(w_nk: &[f32], n: usize) -> f32 {
-    let sum_sq: f64 = w_nk.par_iter().map(|&v| (v as f64) * (v as f64)).sum();
-    (sum_sq / n as f64).sqrt() as f32
-}
-fn max_row_l2(w_nk: &[f32], n: usize, k: usize) -> f32 {
-    w_nk.par_chunks_exact(k)
-        .take(n)
-        .map(|row| row.iter().map(|&v| v * v).sum::<f32>().sqrt())
-        .reduce(|| 0.0f32, f32::max)
-}
-fn pow2_safe_div(est_rms: f32, est_peak: f32, rms_cap: f32, peak_cap: f32) -> f32 {
-    let mut div = 1.0f32;
-    while est_rms / div > rms_cap || (est_peak / div > peak_cap && est_rms / (div * 2.0) >= 0.05) {
-        div *= 2.0;
-    }
-    div
-}
-fn encoder_causal_gqa_f32(
-    q_raw: &[f32],
-    k_raw: &[f32],
-    v_raw: &[f32],
-    q_norm: &[f32],
-    k_norm: &[f32],
-) -> Vec<f32> {
-    let mut inv_freq = [0.0f32; TEXT_HEAD_DIM / 2];
-    for (d, slot) in inv_freq.iter_mut().enumerate() {
-        *slot = 1.0 / 1_000_000.0f32.powf((2 * d) as f32 / TEXT_HEAD_DIM as f32);
-    }
-    let mut q = vec![0.0f32; TEXT_TOKENS * TEXT_HEADS * TEXT_HEAD_DIM];
-    for t in 0..TEXT_TOKENS {
-        for h in 0..TEXT_HEADS {
-            let src = &q_raw
-                [(t * TEXT_HEADS + h) * TEXT_HEAD_DIM..(t * TEXT_HEADS + h + 1) * TEXT_HEAD_DIM];
-            let sq: f32 = src.iter().map(|&v| v * v).sum();
-            let rstd = 1.0 / (sq / TEXT_HEAD_DIM as f32 + 1e-6).sqrt();
-            let dst = &mut q
-                [(t * TEXT_HEADS + h) * TEXT_HEAD_DIM..(t * TEXT_HEADS + h + 1) * TEXT_HEAD_DIM];
-            for (d, &freq) in inv_freq.iter().enumerate() {
-                let x0 = src[d] * rstd * q_norm[d];
-                let x1 = src[d + TEXT_HEAD_DIM / 2] * rstd * q_norm[d + TEXT_HEAD_DIM / 2];
-                let (s, c) = ((t as f32) * freq).sin_cos();
-                dst[d] = x0 * c - x1 * s;
-                dst[d + TEXT_HEAD_DIM / 2] = x0 * s + x1 * c;
-            }
-        }
-    }
-    let mut k = vec![0.0f32; TEXT_TOKENS * TEXT_KV_HEADS * TEXT_HEAD_DIM];
-    for t in 0..TEXT_TOKENS {
-        for h in 0..TEXT_KV_HEADS {
-            let src = &k_raw[(t * TEXT_KV_HEADS + h) * TEXT_HEAD_DIM
-                ..(t * TEXT_KV_HEADS + h + 1) * TEXT_HEAD_DIM];
-            let sq: f32 = src.iter().map(|&v| v * v).sum();
-            let rstd = 1.0 / (sq / TEXT_HEAD_DIM as f32 + 1e-6).sqrt();
-            let dst = &mut k[(t * TEXT_KV_HEADS + h) * TEXT_HEAD_DIM
-                ..(t * TEXT_KV_HEADS + h + 1) * TEXT_HEAD_DIM];
-            for (d, &freq) in inv_freq.iter().enumerate() {
-                let x0 = src[d] * rstd * k_norm[d];
-                let x1 = src[d + TEXT_HEAD_DIM / 2] * rstd * k_norm[d + TEXT_HEAD_DIM / 2];
-                let (s, c) = ((t as f32) * freq).sin_cos();
-                dst[d] = x0 * c - x1 * s;
-                dst[d + TEXT_HEAD_DIM / 2] = x0 * s + x1 * c;
-            }
-        }
-    }
-    let scale = 1.0 / (TEXT_HEAD_DIM as f32).sqrt();
-    let group = TEXT_HEADS / TEXT_KV_HEADS;
-    let mut out = vec![0.0f32; TEXT_TOKENS * TEXT_HEADS * TEXT_HEAD_DIM];
-    out.par_chunks_exact_mut(TEXT_HEADS * TEXT_HEAD_DIM)
-        .enumerate()
-        .for_each(|(tq, out_tok)| {
-            let mut probs = [0.0f32; TEXT_TOKENS];
-            for h in 0..TEXT_HEADS {
-                let kvh = h / group;
-                let q_vec = &q[(tq * TEXT_HEADS + h) * TEXT_HEAD_DIM
-                    ..(tq * TEXT_HEADS + h + 1) * TEXT_HEAD_DIM];
-                let mut max_s = f32::NEG_INFINITY;
-                for (tk, pslot) in probs.iter_mut().enumerate().take(tq + 1) {
-                    let k_vec = &k[(tk * TEXT_KV_HEADS + kvh) * TEXT_HEAD_DIM
-                        ..(tk * TEXT_KV_HEADS + kvh + 1) * TEXT_HEAD_DIM];
-                    let mut dot = 0.0f32;
-                    for d in 0..TEXT_HEAD_DIM {
-                        dot += q_vec[d] * k_vec[d];
-                    }
-                    let s = dot * scale;
-                    *pslot = s;
-                    if s > max_s {
-                        max_s = s;
-                    }
-                }
-                let mut denom = 0.0f32;
-                for pslot in probs.iter_mut().take(tq + 1) {
-                    let e = (*pslot - max_s).exp();
-                    *pslot = e;
-                    denom += e;
-                }
-                let inv_denom = 1.0 / denom;
-                let out_head = &mut out_tok[h * TEXT_HEAD_DIM..(h + 1) * TEXT_HEAD_DIM];
-                for (tk, &prob) in probs.iter().enumerate().take(tq + 1) {
-                    let p = prob * inv_denom;
-                    let v_vec = &v_raw[(tk * TEXT_KV_HEADS + kvh) * TEXT_HEAD_DIM
-                        ..(tk * TEXT_KV_HEADS + kvh + 1) * TEXT_HEAD_DIM];
-                    for d in 0..TEXT_HEAD_DIM {
-                        out_head[d] += p * v_vec[d];
-                    }
-                }
-                for v in out_head.iter_mut() {
-                    *v = quant_f16_f32(v.clamp(-65504.0, 65504.0));
-                }
-            }
-        });
-    out
 }
 fn convert_encoder(paths: &[PathBuf], output_path: &Path, cancel: &AtomicBool) -> bool {
     let Some(buffers) = paths
@@ -406,343 +256,163 @@ fn convert_encoder(paths: &[PathBuf], output_path: &Path, cancel: &AtomicBool) -
     };
     let pfx = ["model.", ""];
     let mut out = PackedMap::new();
-    let res_scale = 8.0f32;
-    let (emb_shape, mut emb_vals) = raw.read_f32(&find_key_set(&raw, &pfx, "embed_tokens.weight"));
-    for v in &mut emb_vals {
-        *v = quant_f16_f32(*v / res_scale);
-    }
-    insert_f16(&mut out, "embed_tokens.weight", emb_shape, &emb_vals);
-    let mut x = vec![0.0f32; TEXT_TOKENS * TEXT_DIM];
-    for r in 0..TEXT_TOKENS {
-        let tok = *CALIB_PREFIX.get(r).unwrap_or(&(TEXT_PAD_ID as usize));
-        let src = &emb_vals[tok * TEXT_DIM..(tok + 1) * TEXT_DIM];
-        x[r * TEXT_DIM..(r + 1) * TEXT_DIM].copy_from_slice(src);
-    }
-    let sqrt_k = (TEXT_DIM as f32).sqrt();
-    let kv_dim = TEXT_KV_HEADS * TEXT_HEAD_DIM;
+    let Some((s, b)) = raw
+        .find(&pfx, "embed_tokens.weight")
+        .and_then(|v| decode_bf16_bytes(&v))
+    else {
+        return false;
+    };
+    insert_bf16_raw(&mut out, "embed_tokens.weight", s, b);
     for i in 0..TEXT_LAYERS {
         if cancel.load(Ordering::Acquire) {
             return false;
         }
         let p = format!("layers.{i}");
-        let (_, mut ln1) = raw.read_f32(&find_key_set(
-            &raw,
-            &pfx,
-            &format!("{p}.input_layernorm.weight"),
-        ));
-        let (_, q_norm) = raw.read_f32(&find_key_set(
-            &raw,
-            &pfx,
-            &format!("{p}.self_attn.q_norm.weight"),
-        ));
-        let (_, k_norm) = raw.read_f32(&find_key_set(
-            &raw,
-            &pfx,
-            &format!("{p}.self_attn.k_norm.weight"),
-        ));
-        let (_, mut wq) = raw.read_f32(&find_key_set(
-            &raw,
-            &pfx,
-            &format!("{p}.self_attn.q_proj.weight"),
-        ));
-        let (_, mut wk) = raw.read_f32(&find_key_set(
-            &raw,
-            &pfx,
-            &format!("{p}.self_attn.k_proj.weight"),
-        ));
-        let (_, mut wv) = raw.read_f32(&find_key_set(
-            &raw,
-            &pfx,
-            &format!("{p}.self_attn.v_proj.weight"),
-        ));
-        let (_, mut wo) = raw.read_f32(&find_key_set(
-            &raw,
-            &pfx,
-            &format!("{p}.self_attn.o_proj.weight"),
-        ));
-        for v in &mut wo {
-            *v /= res_scale;
+        for (dst, src) in [
+            ("ln1.gamma", "input_layernorm.weight"),
+            ("ln2.gamma", "post_attention_layernorm.weight"),
+            ("attn.q_norm", "self_attn.q_norm.weight"),
+            ("attn.k_norm", "self_attn.k_norm.weight"),
+        ] {
+            let Some((s, b)) = raw
+                .find(&pfx, &format!("{p}.{src}"))
+                .and_then(|v| decode_bf16_bytes(&v))
+            else {
+                return false;
+            };
+            insert_bf16_raw(&mut out, format!("{p}.{dst}"), s, b);
         }
-        loop {
-            let ln1_q: Vec<f32> = ln1
-                .iter()
-                .map(|&v| quant_f16_f32(v.clamp(-65504.0, 65504.0)))
-                .collect();
-            let norm1_test = rmsnorm_f16_sim(&x, &ln1_q, TEXT_TOKENS, TEXT_DIM);
-            if !norm1_test
-                .iter()
-                .any(|&v| !v.is_finite() || v.abs() > 2000.0)
-            {
-                break;
-            }
-            for v in &mut ln1 {
-                *v /= 8.0;
-            }
-            for v in &mut wq {
-                *v *= 8.0;
-            }
-            for v in &mut wk {
-                *v *= 8.0;
-            }
-            for v in &mut wv {
-                *v *= 8.0;
-            }
-        }
-        let ln1_q: Vec<f32> = ln1
-            .iter()
-            .map(|&v| quant_f16_f32(v.clamp(-65504.0, 65504.0)))
-            .collect();
-        let norm1 = rmsnorm_f16_sim(&x, &ln1_q, TEXT_TOKENS, TEXT_DIM);
-        let ln1_rms = (ln1.iter().map(|&v| v * v).sum::<f32>() / TEXT_DIM as f32).sqrt();
-        let q_sim = matmul_nt_f32(&norm1, &wq, TEXT_TOKENS, TEXT_ATTN_OUT_DIM, TEXT_DIM);
-        let q_max = q_sim.iter().fold(
-            max_row_l2(&wq, TEXT_ATTN_OUT_DIM, TEXT_DIM) * sqrt_k * ln1_rms * 0.5,
-            |m, &v| m.max(v.abs()),
-        );
-        let mut q_div = 1.0f32;
-        while q_max / q_div > 2000.0 {
-            q_div *= 2.0;
-        }
-        if q_div > 1.0 {
-            for v in &mut wq {
-                *v /= q_div;
-            }
-        }
-        let k_sim = matmul_nt_f32(&norm1, &wk, TEXT_TOKENS, kv_dim, TEXT_DIM);
-        let k_max = k_sim.iter().fold(
-            max_row_l2(&wk, kv_dim, TEXT_DIM) * sqrt_k * ln1_rms * 0.5,
-            |m, &v| m.max(v.abs()),
-        );
-        let mut k_div = 1.0f32;
-        while k_max / k_div > 2000.0 {
-            k_div *= 2.0;
-        }
-        if k_div > 1.0 {
-            for v in &mut wk {
-                *v /= k_div;
-            }
-        }
-        let v_sim = matmul_nt_f32(&norm1, &wv, TEXT_TOKENS, kv_dim, TEXT_DIM);
-        let v_max = v_sim.iter().fold(
-            max_row_l2(&wv, kv_dim, TEXT_DIM) * sqrt_k * ln1_rms * 0.5,
-            |m, &v| m.max(v.abs()),
-        );
-        let wo_max = wo.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-        let mut v_div = 1.0f32;
-        while (v_max / v_div > 2000.0) && (wo_max * v_div * 2.0 < 30_000.0) {
-            v_div *= 2.0;
-        }
-        if v_div > 1.0 {
-            for v in &mut wv {
-                *v /= v_div;
-            }
-            for v in &mut wo {
-                *v *= v_div;
-            }
-        }
-        let q_scaled = matmul_nt_f32(&norm1, &wq, TEXT_TOKENS, TEXT_ATTN_OUT_DIM, TEXT_DIM);
-        let k_scaled = matmul_nt_f32(&norm1, &wk, TEXT_TOKENS, kv_dim, TEXT_DIM);
-        let v_scaled = matmul_nt_f32(&norm1, &wv, TEXT_TOKENS, kv_dim, TEXT_DIM);
-        let attn_in = encoder_causal_gqa_f32(&q_scaled, &k_scaled, &v_scaled, &q_norm, &k_norm);
-        let attn_delta = matmul_nt_f32(&attn_in, &wo, TEXT_TOKENS, TEXT_DIM, TEXT_ATTN_OUT_DIM);
-        for idx in 0..x.len() {
-            x[idx] = quant_f16_f32((x[idx] + attn_delta[idx]).clamp(-65504.0, 65504.0));
-        }
-        let (_, mut ln2) = raw.read_f32(&find_key_set(
-            &raw,
-            &pfx,
-            &format!("{p}.post_attention_layernorm.weight"),
-        ));
-        let (_, mut w_gate) = raw.read_f32(&find_key_set(
-            &raw,
-            &pfx,
-            &format!("{p}.mlp.gate_proj.weight"),
-        ));
-        let (_, mut w_up) = raw.read_f32(&find_key_set(
-            &raw,
-            &pfx,
-            &format!("{p}.mlp.up_proj.weight"),
-        ));
-        let (_, mut w_down) = raw.read_f32(&find_key_set(
-            &raw,
-            &pfx,
-            &format!("{p}.mlp.down_proj.weight"),
-        ));
-        for v in &mut w_down {
-            *v /= res_scale;
-        }
-        loop {
-            let ln2_q: Vec<f32> = ln2
-                .iter()
-                .map(|&v| quant_f16_f32(v.clamp(-65504.0, 65504.0)))
-                .collect();
-            let norm2_test = rmsnorm_f16_sim(&x, &ln2_q, TEXT_TOKENS, TEXT_DIM);
-            if !norm2_test
-                .iter()
-                .any(|&v| !v.is_finite() || v.abs() > 2000.0)
-            {
-                break;
-            }
-            for v in &mut ln2 {
-                *v /= 8.0;
-            }
-            for v in &mut w_gate {
-                *v *= 8.0;
-            }
-            for v in &mut w_up {
-                *v *= 8.0;
-            }
-        }
-        let ln2_q: Vec<f32> = ln2
-            .iter()
-            .map(|&v| quant_f16_f32(v.clamp(-65504.0, 65504.0)))
-            .collect();
-        let norm2 = rmsnorm_f16_sim(&x, &ln2_q, TEXT_TOKENS, TEXT_DIM);
-        let ln2_rms = (ln2.iter().map(|&v| v * v).sum::<f32>() / TEXT_DIM as f32).sqrt();
-        let mut gate_act = matmul_nt_f32(&norm2, &w_gate, TEXT_TOKENS, TEXT_FFN_DIM, TEXT_DIM);
-        for v in &mut gate_act {
-            *v /= 1.0 + (-*v).exp();
-        }
-        let up_act = matmul_nt_f32(&norm2, &w_up, TEXT_TOKENS, TEXT_FFN_DIM, TEXT_DIM);
-        let gate_bound = max_row_l2(&w_gate, TEXT_FFN_DIM, TEXT_DIM) * sqrt_k * ln2_rms * 0.5;
-        let up_bound = max_row_l2(&w_up, TEXT_FFN_DIM, TEXT_DIM) * sqrt_k * ln2_rms * 0.5;
-        let ffn_raw_max = gate_act
-            .iter()
-            .zip(up_act.iter())
-            .fold(up_bound.max(gate_bound * up_bound * 0.25), |m, (&a, &b)| {
-                m.max((a * b).abs()).max(b.abs())
-            });
-        let down_max = w_down.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-        let mut ffn_div = 1.0f32;
-        while (ffn_raw_max / ffn_div > 2000.0) && (down_max * ffn_div * 2.0 < 30_000.0) {
-            ffn_div *= 2.0;
-        }
-        if ffn_div > 1.0 {
-            for v in &mut w_up {
-                *v /= ffn_div;
-            }
-            for v in &mut w_down {
-                *v *= ffn_div;
-            }
-        }
-        let ffn_hid: Vec<f32> = gate_act
-            .iter()
-            .zip(up_act.iter())
-            .map(|(&a, &b)| quant_f16_f32(((a * b) / ffn_div).clamp(-65504.0, 65504.0)))
-            .collect();
-        let ffn_delta = matmul_nt_f32(&ffn_hid, &w_down, TEXT_TOKENS, TEXT_DIM, TEXT_FFN_DIM);
-        for idx in 0..x.len() {
-            x[idx] = quant_f16_f32((x[idx] + ffn_delta[idx]).clamp(-65504.0, 65504.0));
-        }
-        insert_f16(
+        let Some((_, bq)) = raw
+            .find(&pfx, &format!("{p}.self_attn.q_proj.weight"))
+            .and_then(|v| decode_bf16_bytes(&v))
+        else {
+            return false;
+        };
+        let Some((_, bk)) = raw
+            .find(&pfx, &format!("{p}.self_attn.k_proj.weight"))
+            .and_then(|v| decode_bf16_bytes(&v))
+        else {
+            return false;
+        };
+        let Some((_, bv)) = raw
+            .find(&pfx, &format!("{p}.self_attn.v_proj.weight"))
+            .and_then(|v| decode_bf16_bytes(&v))
+        else {
+            return false;
+        };
+        let mut qkv = Vec::with_capacity(TEXT_QKV_DIM * TEXT_DIM * 2);
+        qkv.extend_from_slice(&bq);
+        qkv.extend_from_slice(&bk);
+        qkv.extend_from_slice(&bv);
+        insert_bf16_raw(
             &mut out,
-            format!("layers.{i}.ln1.gamma"),
-            vec![TEXT_DIM],
-            &ln1,
+            format!("{p}.attn.qkv.weight"),
+            vec![TEXT_QKV_DIM, TEXT_DIM],
+            qkv,
         );
-        insert_f16(
-            &mut out,
-            format!("layers.{i}.attn.q_norm"),
-            vec![TEXT_HEAD_DIM],
-            &q_norm,
-        );
-        insert_f16(
-            &mut out,
-            format!("layers.{i}.attn.k_norm"),
-            vec![TEXT_HEAD_DIM],
-            &k_norm,
-        );
-        let mut wqkv = Vec::with_capacity(TEXT_QKV_DIM * TEXT_DIM);
-        wqkv.extend_from_slice(&wq);
-        wqkv.extend_from_slice(&wk);
-        wqkv.extend_from_slice(&wv);
-        insert_packed_nk(
-            &mut out,
-            format!("layers.{i}.attn.qkv.weight"),
-            &wqkv,
-            TEXT_DIM,
-            TEXT_QKV_DIM,
-        );
-        insert_packed_nk(
-            &mut out,
-            format!("layers.{i}.attn.o.weight"),
-            &wo,
-            TEXT_ATTN_OUT_DIM,
-            TEXT_DIM,
-        );
-        insert_f16(
-            &mut out,
-            format!("layers.{i}.ln2.gamma"),
-            vec![TEXT_DIM],
-            &ln2,
-        );
-        insert_packed_nk(
-            &mut out,
-            format!("layers.{i}.mlp.gate.weight"),
-            &w_gate,
-            TEXT_DIM,
-            TEXT_FFN_DIM,
-        );
-        insert_packed_nk(
-            &mut out,
-            format!("layers.{i}.mlp.up.weight"),
-            &w_up,
-            TEXT_DIM,
-            TEXT_FFN_DIM,
-        );
-        insert_packed_nk(
-            &mut out,
-            format!("layers.{i}.mlp.down.weight"),
-            &w_down,
-            TEXT_FFN_DIM,
-            TEXT_DIM,
-        );
+        for (dst, src, shape) in [
+            (
+                "attn.o.weight",
+                "self_attn.o_proj.weight",
+                vec![TEXT_DIM, TEXT_ATTN_OUT_DIM],
+            ),
+            (
+                "mlp.gate.weight",
+                "mlp.gate_proj.weight",
+                vec![TEXT_FFN_DIM, TEXT_DIM],
+            ),
+            (
+                "mlp.up.weight",
+                "mlp.up_proj.weight",
+                vec![TEXT_FFN_DIM, TEXT_DIM],
+            ),
+            (
+                "mlp.down.weight",
+                "mlp.down_proj.weight",
+                vec![TEXT_DIM, TEXT_FFN_DIM],
+            ),
+        ] {
+            let Some((_, b)) = raw
+                .find(&pfx, &format!("{p}.{src}"))
+                .and_then(|v| decode_bf16_bytes(&v))
+            else {
+                return false;
+            };
+            insert_bf16_raw(&mut out, format!("{p}.{dst}"), shape, b);
+        }
     }
     save_packed(&out, output_path)
 }
-fn convert_backbone_gpu(raw: &RawSet<'_>, output_path: &Path, cancel: &AtomicBool) -> bool {
+fn convert_backbone(
+    raw: &RawSet<'_>,
+    gpu_path: &Path,
+    npu_path: &Path,
+    cancel: &AtomicBool,
+) -> bool {
     let pfx = ["", "model.diffusion_model."];
-    let mut out = PackedMap::new();
-    for (name, k, n) in [
-        ("t_embedder.mlp.0", TIME_EMB_DIM, TIME_HID_DIM),
-        ("t_embedder.mlp.2", TIME_HID_DIM, TIME_EMB_DIM),
+    let mut gpu = PackedMap::new();
+    let mut npu = PackedMap::new();
+    for (name, shape_w, shape_b) in [
+        (
+            "t_embedder.mlp.0",
+            vec![TIME_HID_DIM, TIME_EMB_DIM],
+            vec![TIME_HID_DIM],
+        ),
+        (
+            "t_embedder.mlp.2",
+            vec![TIME_EMB_DIM, TIME_HID_DIM],
+            vec![TIME_EMB_DIM],
+        ),
     ] {
-        let (_, w) = raw.read_f32(&find_key_set(raw, &pfx, &format!("{name}.weight")));
-        let (_, b) = raw.read_f32(&find_key_set(raw, &pfx, &format!("{name}.bias")));
-        insert_f16(
-            &mut out,
-            format!("{name}.weight"),
-            vec![k, n],
-            &transpose_2d(&w, n, k),
-        );
-        insert_f16(&mut out, format!("{name}.bias"), vec![n], &b);
+        let Some((_, bw)) = raw
+            .find(&pfx, &format!("{name}.weight"))
+            .and_then(|v| decode_bf16_bytes(&v))
+        else {
+            return false;
+        };
+        let Some((_, bb)) = raw
+            .find(&pfx, &format!("{name}.bias"))
+            .and_then(|v| decode_bf16_bytes(&v))
+        else {
+            return false;
+        };
+        insert_bf16_raw(&mut gpu, format!("{name}.weight"), shape_w, bw);
+        insert_bf16_raw(&mut gpu, format!("{name}.bias"), shape_b, bb);
     }
-    let (_, cap_norm) = raw.read_f32(&find_key_set(raw, &pfx, "cap_embedder.0.weight"));
-    let (_, cap_lin_w) = raw.read_f32(&find_key_set(raw, &pfx, "cap_embedder.1.weight"));
-    let (_, cap_lin_b) = raw.read_f32(&find_key_set(raw, &pfx, "cap_embedder.1.bias"));
-    let (_, cap_pad) = raw.read_f32(&find_key_set(raw, &pfx, "cap_pad_token"));
-    insert_f16(
-        &mut out,
-        "cap_embedder.norm.gamma",
-        vec![TEXT_DIM],
-        &cap_norm,
-    );
-    insert_packed_nk(
-        &mut out,
-        "cap_embedder.linear.weight",
-        &cap_lin_w,
-        TEXT_DIM,
-        MODEL_DIM,
-    );
-    insert_f16(
-        &mut out,
-        "cap_embedder.linear.bias",
-        vec![MODEL_DIM],
-        &cap_lin_b,
-    );
-    insert_f16(&mut out, "cap_pad_token", vec![MODEL_DIM], &cap_pad);
-    let (_, x_w_raw) = raw.read_f32(&find_key_set(raw, &pfx, "all_x_embedder.2-1.weight"));
-    let (_, x_b) = raw.read_f32(&find_key_set(raw, &pfx, "all_x_embedder.2-1.bias"));
+    for (dst, src, shape) in [
+        (
+            "cap_embedder.norm.gamma",
+            "cap_embedder.0.weight",
+            vec![TEXT_DIM],
+        ),
+        (
+            "cap_embedder.linear.weight",
+            "cap_embedder.1.weight",
+            vec![MODEL_DIM, TEXT_DIM],
+        ),
+        (
+            "cap_embedder.linear.bias",
+            "cap_embedder.1.bias",
+            vec![MODEL_DIM],
+        ),
+        ("cap_pad_token", "cap_pad_token", vec![MODEL_DIM]),
+        (
+            "x_embedder.bias",
+            "all_x_embedder.2-1.bias",
+            vec![MODEL_DIM],
+        ),
+    ] {
+        let Some((_, b)) = raw.find(&pfx, src).and_then(|v| decode_bf16_bytes(&v)) else {
+            return false;
+        };
+        insert_bf16_raw(&mut gpu, dst, shape, b);
+    }
+    let Some((_, x_w_raw)) = raw
+        .find(&pfx, "all_x_embedder.2-1.weight")
+        .and_then(|v| decode_f32(&v))
+    else {
+        return false;
+    };
     let mut x_w_perm = vec![0.0f32; MODEL_DIM * PATCH_DIM];
     for row in 0..MODEL_DIM {
         for p0 in 0..2 {
@@ -755,304 +425,267 @@ fn convert_backbone_gpu(raw: &RawSet<'_>, output_path: &Path, cancel: &AtomicBoo
             }
         }
     }
-    insert_packed_nk(
-        &mut out,
+    insert_bf16_f32(
+        &mut gpu,
         "x_embedder.weight",
+        vec![MODEL_DIM, PATCH_DIM],
         &x_w_perm,
-        PATCH_DIM,
-        MODEL_DIM,
     );
-    insert_f16(&mut out, "x_embedder.bias", vec![MODEL_DIM], &x_b);
-    let mut pack_block = |src_p: &str, dst_p: &str, modulated: bool| {
-        let (_, an1) = raw.read_f32(&find_key_set(
-            raw,
-            &pfx,
-            &format!("{src_p}.attention_norm1.weight"),
-        ));
-        let (_, an2) = raw.read_f32(&find_key_set(
-            raw,
-            &pfx,
-            &format!("{src_p}.attention_norm2.weight"),
-        ));
-        let (_, fn1) = raw.read_f32(&find_key_set(
-            raw,
-            &pfx,
-            &format!("{src_p}.ffn_norm1.weight"),
-        ));
-        let (_, fn2) = raw.read_f32(&find_key_set(
-            raw,
-            &pfx,
-            &format!("{src_p}.ffn_norm2.weight"),
-        ));
-        insert_f16(
-            &mut out,
-            format!("{dst_p}.attn_norm1"),
-            vec![MODEL_DIM],
-            &an1,
-        );
-        insert_f16(
-            &mut out,
-            format!("{dst_p}.attn_norm2"),
-            vec![MODEL_DIM],
-            &an2,
-        );
-        insert_f16(
-            &mut out,
-            format!("{dst_p}.ffn_norm1"),
-            vec![MODEL_DIM],
-            &fn1,
-        );
-        insert_f16(
-            &mut out,
-            format!("{dst_p}.ffn_norm2"),
-            vec![MODEL_DIM],
-            &fn2,
-        );
-        let (_, mut wq) = raw.read_f32(&find_key_set(
-            raw,
-            &pfx,
-            &format!("{src_p}.attention.to_q.weight"),
-        ));
-        let (_, mut wk) = raw.read_f32(&find_key_set(
-            raw,
-            &pfx,
-            &format!("{src_p}.attention.to_k.weight"),
-        ));
-        let (_, mut wv) = raw.read_f32(&find_key_set(
-            raw,
-            &pfx,
-            &format!("{src_p}.attention.to_v.weight"),
-        ));
-        let (_, nq) = raw.read_f32(&find_key_set(
-            raw,
-            &pfx,
-            &format!("{src_p}.attention.norm_q.weight"),
-        ));
-        let (_, nk) = raw.read_f32(&find_key_set(
-            raw,
-            &pfx,
-            &format!("{src_p}.attention.norm_k.weight"),
-        ));
-        let (_, mut wo) = raw.read_f32(&find_key_set(
-            raw,
-            &pfx,
-            &format!("{src_p}.attention.to_out.0.weight"),
-        ));
-        let (_, w1) = raw.read_f32(&find_key_set(
-            raw,
-            &pfx,
-            &format!("{src_p}.feed_forward.w1.weight"),
-        ));
-        let (_, mut w3) = raw.read_f32(&find_key_set(
-            raw,
-            &pfx,
-            &format!("{src_p}.feed_forward.w3.weight"),
-        ));
-        let (_, mut w2) = raw.read_f32(&find_key_set(
-            raw,
-            &pfx,
-            &format!("{src_p}.feed_forward.w2.weight"),
-        ));
-        let (msa_scale_est, mlp_scale_est) = if modulated {
-            let (_, ada_w) = raw.read_f32(&find_key_set(
-                raw,
-                &pfx,
-                &format!("{src_p}.adaLN_modulation.0.weight"),
-            ));
-            let (_, ada_b) = raw.read_f32(&find_key_set(
-                raw,
-                &pfx,
-                &format!("{src_p}.adaLN_modulation.0.bias"),
-            ));
-            let mut msa_sq = 0.0f64;
-            for c in 0..MODEL_DIM {
-                let row = &ada_w[c * TIME_EMB_DIM..(c + 1) * TIME_EMB_DIM];
-                let l2 = row.iter().map(|&v| v * v).sum::<f32>().sqrt();
-                let s = (1.0 + ada_b[c]).abs() + l2;
-                msa_sq += (s as f64) * (s as f64);
-            }
-            let mut mlp_sq = 0.0f64;
-            for c in (MODEL_DIM * 2)..(MODEL_DIM * 3) {
-                let row = &ada_w[c * TIME_EMB_DIM..(c + 1) * TIME_EMB_DIM];
-                let l2 = row.iter().map(|&v| v * v).sum::<f32>().sqrt();
-                let s = (1.0 + ada_b[c]).abs() + l2;
-                mlp_sq += (s as f64) * (s as f64);
-            }
-            insert_f16(
-                &mut out,
-                format!("{dst_p}.adaln.weight"),
-                vec![TIME_EMB_DIM, ADALN_DIM],
-                &transpose_2d(&ada_w, ADALN_DIM, TIME_EMB_DIM),
-            );
-            insert_f16(
-                &mut out,
-                format!("{dst_p}.adaln.bias"),
-                vec![ADALN_DIM],
-                &ada_b,
-            );
-            (
-                ((msa_sq / MODEL_DIM as f64).sqrt() as f32).max(1.0),
-                ((mlp_sq / MODEL_DIM as f64).sqrt() as f32).max(1.0),
-            )
-        } else {
-            (1.0f32, 1.0f32)
-        };
-        let an1_rms = (an1.iter().map(|&v| v * v).sum::<f32>() / MODEL_DIM as f32)
-            .sqrt()
-            .max(0.25)
-            * msa_scale_est;
-        let q_div = pow2_safe_div(
-            rms_gain(&wq, MODEL_DIM) * an1_rms,
-            max_row_l2(&wq, MODEL_DIM, MODEL_DIM) * an1_rms,
-            2.0,
-            32.0,
-        );
-        let k_div = pow2_safe_div(
-            rms_gain(&wk, MODEL_DIM) * an1_rms,
-            max_row_l2(&wk, MODEL_DIM, MODEL_DIM) * an1_rms,
-            2.0,
-            32.0,
-        );
-        let v_div = pow2_safe_div(
-            rms_gain(&wv, MODEL_DIM) * an1_rms,
-            max_row_l2(&wv, MODEL_DIM, MODEL_DIM) * an1_rms,
-            2.0,
-            32.0,
-        );
-        let v_out_rms = (rms_gain(&wv, MODEL_DIM) * an1_rms / v_div).max(0.5);
-        let o_div = pow2_safe_div(
-            rms_gain(&wo, MODEL_DIM) * v_out_rms,
-            max_row_l2(&wo, MODEL_DIM, MODEL_DIM) * v_out_rms,
-            2.0,
-            32.0,
-        );
-        let fn1_rms = (fn1.iter().map(|&v| v * v).sum::<f32>() / MODEL_DIM as f32)
-            .sqrt()
-            .max(0.25)
-            * mlp_scale_est;
-        let w1_gain = (rms_gain(&w1, MODEL_FFN_DIM) * fn1_rms).max(1.0);
-        let w1_peak = (max_row_l2(&w1, MODEL_FFN_DIM, MODEL_DIM) * fn1_rms).max(1.0);
-        let w3_div = pow2_safe_div(
-            rms_gain(&w3, MODEL_FFN_DIM) * fn1_rms * w1_gain,
-            max_row_l2(&w3, MODEL_FFN_DIM, MODEL_DIM) * fn1_rms * w1_peak,
-            2.0,
-            64.0,
-        );
-        let mlp_hid_rms = (rms_gain(&w3, MODEL_FFN_DIM) * fn1_rms * w1_gain / w3_div).max(0.5);
-        let w2_div = pow2_safe_div(
-            rms_gain(&w2, MODEL_DIM) * mlp_hid_rms,
-            max_row_l2(&w2, MODEL_DIM, MODEL_FFN_DIM) * mlp_hid_rms,
-            2.0,
-            32.0,
-        );
-        for (slice, div) in [
-            (&mut wq, q_div),
-            (&mut wk, k_div),
-            (&mut wv, v_div),
-            (&mut wo, o_div),
-            (&mut w3, w3_div),
-            (&mut w2, w2_div),
+    let mut pack_block = |p: &str,
+                          modulated: bool,
+                          split_attn: bool,
+                          split_ffn: bool|
+     -> Option<()> {
+        for (dst, src) in [
+            ("attn_norm1", "attention_norm1.weight"),
+            ("attn_norm2", "attention_norm2.weight"),
+            ("ffn_norm1", "ffn_norm1.weight"),
+            ("ffn_norm2", "ffn_norm2.weight"),
+            ("attn.norm_q", "attention.norm_q.weight"),
+            ("attn.norm_k", "attention.norm_k.weight"),
         ] {
-            if div > 1.0 {
-                for v in slice.iter_mut() {
-                    *v /= div;
-                }
-            }
+            let (s, b) = decode_bf16_bytes(&raw.find(&pfx, &format!("{p}.{src}"))?)?;
+            insert_bf16_raw(&mut gpu, format!("{p}.{dst}"), s, b);
         }
-        let mut wqkv = Vec::with_capacity(MODEL_QKV_DIM * MODEL_DIM);
-        wqkv.extend_from_slice(&wq);
-        wqkv.extend_from_slice(&wk);
-        wqkv.extend_from_slice(&wv);
-        insert_packed_nk(
-            &mut out,
-            format!("{dst_p}.attn.qkv.weight"),
-            &wqkv,
-            MODEL_DIM,
-            MODEL_QKV_DIM,
-        );
-        insert_f16(
-            &mut out,
-            format!("{dst_p}.attn.norm_q"),
-            vec![MODEL_HEAD_DIM],
-            &nq,
-        );
-        insert_f16(
-            &mut out,
-            format!("{dst_p}.attn.norm_k"),
-            vec![MODEL_HEAD_DIM],
-            &nk,
-        );
-        insert_packed_nk(
-            &mut out,
-            format!("{dst_p}.attn.out.weight"),
-            &wo,
-            MODEL_DIM,
-            MODEL_DIM,
-        );
-        insert_packed_nk(
-            &mut out,
-            format!("{dst_p}.ffn.w1.weight"),
-            &w1,
-            MODEL_DIM,
-            MODEL_FFN_DIM,
-        );
-        insert_packed_nk(
-            &mut out,
-            format!("{dst_p}.ffn.w3.weight"),
-            &w3,
-            MODEL_DIM,
-            MODEL_FFN_DIM,
-        );
-        insert_packed_nk(
-            &mut out,
-            format!("{dst_p}.ffn.w2.weight"),
-            &w2,
-            MODEL_FFN_DIM,
-            MODEL_DIM,
-        );
+        if modulated {
+            let (_, aw) =
+                decode_bf16_bytes(&raw.find(&pfx, &format!("{p}.adaLN_modulation.0.weight"))?)?;
+            let (_, ab) =
+                decode_bf16_bytes(&raw.find(&pfx, &format!("{p}.adaLN_modulation.0.bias"))?)?;
+            insert_bf16_raw(
+                &mut gpu,
+                format!("{p}.adaln.weight"),
+                vec![ADALN_DIM, TIME_EMB_DIM],
+                aw,
+            );
+            insert_bf16_raw(&mut gpu, format!("{p}.adaln.bias"), vec![ADALN_DIM], ab);
+        }
+        let (_, bq) = decode_bf16_bytes(&raw.find(&pfx, &format!("{p}.attention.to_q.weight"))?)?;
+        let (_, bk) = decode_bf16_bytes(&raw.find(&pfx, &format!("{p}.attention.to_k.weight"))?)?;
+        let (_, bv) = decode_bf16_bytes(&raw.find(&pfx, &format!("{p}.attention.to_v.weight"))?)?;
+        let (_, bo) =
+            decode_bf16_bytes(&raw.find(&pfx, &format!("{p}.attention.to_out.0.weight"))?)?;
+        if split_attn {
+            let row_b = MODEL_DIM * 2;
+            let mut qkv_g = Vec::with_capacity(SPLIT_MODEL_N.gpu_len * 3 * row_b);
+            qkv_g.extend_from_slice(&slice_rows_bytes(
+                &bq,
+                row_b,
+                SPLIT_MODEL_N.gpu_offset,
+                SPLIT_MODEL_N.gpu_len,
+            ));
+            qkv_g.extend_from_slice(&slice_rows_bytes(
+                &bk,
+                row_b,
+                SPLIT_MODEL_N.gpu_offset,
+                SPLIT_MODEL_N.gpu_len,
+            ));
+            qkv_g.extend_from_slice(&slice_rows_bytes(
+                &bv,
+                row_b,
+                SPLIT_MODEL_N.gpu_offset,
+                SPLIT_MODEL_N.gpu_len,
+            ));
+            insert_bf16_raw(
+                &mut gpu,
+                format!("{p}.attn.qkv.weight"),
+                vec![SPLIT_MODEL_N.gpu_len * 3, MODEL_DIM],
+                qkv_g,
+            );
+            let bo_g = slice_cols_bytes(
+                &bo,
+                MODEL_DIM,
+                MODEL_DIM,
+                SPLIT_MODEL_N.gpu_offset,
+                SPLIT_MODEL_N.gpu_len,
+                2,
+            );
+            insert_bf16_raw(
+                &mut gpu,
+                format!("{p}.attn.out.weight"),
+                vec![MODEL_DIM, SPLIT_MODEL_N.gpu_len],
+                bo_g,
+            );
+            let (_, fq) = decode_f32(&raw.find(&pfx, &format!("{p}.attention.to_q.weight"))?)?;
+            let (_, fk) = decode_f32(&raw.find(&pfx, &format!("{p}.attention.to_k.weight"))?)?;
+            let (_, fv) = decode_f32(&raw.find(&pfx, &format!("{p}.attention.to_v.weight"))?)?;
+            let (_, fo) = decode_f32(&raw.find(&pfx, &format!("{p}.attention.to_out.0.weight"))?)?;
+            let mut qkv_n = Vec::with_capacity(SPLIT_MODEL_N.npu_len * 3 * MODEL_DIM);
+            qkv_n.extend_from_slice(&fq[SPLIT_MODEL_N.npu_offset * MODEL_DIM..]);
+            qkv_n.extend_from_slice(&fk[SPLIT_MODEL_N.npu_offset * MODEL_DIM..]);
+            qkv_n.extend_from_slice(&fv[SPLIT_MODEL_N.npu_offset * MODEL_DIM..]);
+            insert_bfp16_f32(
+                &mut npu,
+                format!("{p}.attn.qkv.weight"),
+                SPLIT_MODEL_N.npu_len * 3,
+                MODEL_DIM,
+                &qkv_n,
+            )?;
+            let fo_n = slice_cols_f32(
+                &fo,
+                MODEL_DIM,
+                MODEL_DIM,
+                SPLIT_MODEL_N.npu_offset,
+                SPLIT_MODEL_N.npu_len,
+            );
+            insert_bfp16_f32(
+                &mut npu,
+                format!("{p}.attn.out.weight"),
+                MODEL_DIM,
+                SPLIT_MODEL_N.npu_len,
+                &fo_n,
+            )?;
+        } else {
+            let mut qkv = Vec::with_capacity(MODEL_QKV_DIM * MODEL_DIM * 2);
+            qkv.extend_from_slice(&bq);
+            qkv.extend_from_slice(&bk);
+            qkv.extend_from_slice(&bv);
+            insert_bf16_raw(
+                &mut gpu,
+                format!("{p}.attn.qkv.weight"),
+                vec![MODEL_QKV_DIM, MODEL_DIM],
+                qkv,
+            );
+            insert_bf16_raw(
+                &mut gpu,
+                format!("{p}.attn.out.weight"),
+                vec![MODEL_DIM, MODEL_DIM],
+                bo,
+            );
+        }
+        let (_, bw1) = decode_bf16_bytes(&raw.find(&pfx, &format!("{p}.feed_forward.w1.weight"))?)?;
+        let (_, bw3) = decode_bf16_bytes(&raw.find(&pfx, &format!("{p}.feed_forward.w3.weight"))?)?;
+        let (_, bw2) = decode_bf16_bytes(&raw.find(&pfx, &format!("{p}.feed_forward.w2.weight"))?)?;
+        if split_ffn {
+            let row_b = MODEL_DIM * 2;
+            let mut w13_g = Vec::with_capacity(SPLIT_FFN_N.gpu_len * 2 * row_b);
+            w13_g.extend_from_slice(&slice_rows_bytes(
+                &bw1,
+                row_b,
+                SPLIT_FFN_N.gpu_offset,
+                SPLIT_FFN_N.gpu_len,
+            ));
+            w13_g.extend_from_slice(&slice_rows_bytes(
+                &bw3,
+                row_b,
+                SPLIT_FFN_N.gpu_offset,
+                SPLIT_FFN_N.gpu_len,
+            ));
+            insert_bf16_raw(
+                &mut gpu,
+                format!("{p}.ffn.w13.weight"),
+                vec![SPLIT_FFN_N.gpu_len * 2, MODEL_DIM],
+                w13_g,
+            );
+            let bw2_g = slice_cols_bytes(
+                &bw2,
+                MODEL_DIM,
+                MODEL_FFN_DIM,
+                SPLIT_FFN_N.gpu_offset,
+                SPLIT_FFN_N.gpu_len,
+                2,
+            );
+            insert_bf16_raw(
+                &mut gpu,
+                format!("{p}.ffn.w2.weight"),
+                vec![MODEL_DIM, SPLIT_FFN_N.gpu_len],
+                bw2_g,
+            );
+            let (_, fw1) = decode_f32(&raw.find(&pfx, &format!("{p}.feed_forward.w1.weight"))?)?;
+            let (_, fw3) = decode_f32(&raw.find(&pfx, &format!("{p}.feed_forward.w3.weight"))?)?;
+            let (_, fw2) = decode_f32(&raw.find(&pfx, &format!("{p}.feed_forward.w2.weight"))?)?;
+            insert_bfp16_f32(
+                &mut npu,
+                format!("{p}.ffn.w1.weight"),
+                SPLIT_FFN_N.npu_len,
+                MODEL_DIM,
+                &fw1[SPLIT_FFN_N.npu_offset * MODEL_DIM..],
+            )?;
+            insert_bfp16_f32(
+                &mut npu,
+                format!("{p}.ffn.w3.weight"),
+                SPLIT_FFN_N.npu_len,
+                MODEL_DIM,
+                &fw3[SPLIT_FFN_N.npu_offset * MODEL_DIM..],
+            )?;
+            let fw2_n = slice_cols_f32(
+                &fw2,
+                MODEL_DIM,
+                MODEL_FFN_DIM,
+                SPLIT_FFN_N.npu_offset,
+                SPLIT_FFN_N.npu_len,
+            );
+            insert_bfp16_f32(
+                &mut npu,
+                format!("{p}.ffn.w2.weight"),
+                MODEL_DIM,
+                SPLIT_FFN_N.npu_len,
+                &fw2_n,
+            )?;
+        } else {
+            let mut w13 = Vec::with_capacity(MODEL_FFN_DIM * 2 * MODEL_DIM * 2);
+            w13.extend_from_slice(&bw1);
+            w13.extend_from_slice(&bw3);
+            insert_bf16_raw(
+                &mut gpu,
+                format!("{p}.ffn.w13.weight"),
+                vec![MODEL_FFN_DIM * 2, MODEL_DIM],
+                w13,
+            );
+            insert_bf16_raw(
+                &mut gpu,
+                format!("{p}.ffn.w2.weight"),
+                vec![MODEL_DIM, MODEL_FFN_DIM],
+                bw2,
+            );
+        }
+        Some(())
     };
     for i in 0..CONTEXT_REFINER_LAYERS {
-        if cancel.load(Ordering::Acquire) {
+        if cancel.load(Ordering::Acquire)
+            || pack_block(&format!("context_refiner.{i}"), false, false, false).is_none()
+        {
             return false;
         }
-        pack_block(
-            &format!("context_refiner.{i}"),
-            &format!("context_refiner.{i}"),
-            false,
-        );
     }
     for i in 0..NOISE_REFINER_LAYERS {
-        if cancel.load(Ordering::Acquire) {
+        if cancel.load(Ordering::Acquire)
+            || pack_block(&format!("noise_refiner.{i}"), true, false, true).is_none()
+        {
             return false;
         }
-        pack_block(
-            &format!("noise_refiner.{i}"),
-            &format!("noise_refiner.{i}"),
-            true,
-        );
     }
     for i in 0..MAIN_LAYERS {
-        if cancel.load(Ordering::Acquire) {
+        if cancel.load(Ordering::Acquire)
+            || pack_block(&format!("layers.{i}"), true, true, true).is_none()
+        {
             return false;
         }
-        pack_block(&format!("layers.{i}"), &format!("layers.{i}"), true);
     }
-    let (_, fl_ada_w) = raw.read_f32(&find_key_set(
-        raw,
-        &pfx,
-        "all_final_layer.2-1.adaLN_modulation.1.weight",
-    ));
-    let (_, fl_ada_b) = raw.read_f32(&find_key_set(
-        raw,
-        &pfx,
-        "all_final_layer.2-1.adaLN_modulation.1.bias",
-    ));
-    let (_, fl_w_raw) = raw.read_f32(&find_key_set(
-        raw,
-        &pfx,
-        "all_final_layer.2-1.linear.weight",
-    ));
-    let (_, fl_b_raw) = raw.read_f32(&find_key_set(raw, &pfx, "all_final_layer.2-1.linear.bias"));
+    let Some((_, fl_ada_w)) = raw
+        .find(&pfx, "all_final_layer.2-1.adaLN_modulation.1.weight")
+        .and_then(|v| decode_bf16_bytes(&v))
+    else {
+        return false;
+    };
+    let Some((_, fl_ada_b)) = raw
+        .find(&pfx, "all_final_layer.2-1.adaLN_modulation.1.bias")
+        .and_then(|v| decode_bf16_bytes(&v))
+    else {
+        return false;
+    };
+    let Some((_, fl_w_raw)) = raw
+        .find(&pfx, "all_final_layer.2-1.linear.weight")
+        .and_then(|v| decode_f32(&v))
+    else {
+        return false;
+    };
+    let Some((_, fl_b_raw)) = raw
+        .find(&pfx, "all_final_layer.2-1.linear.bias")
+        .and_then(|v| decode_f32(&v))
+    else {
+        return false;
+    };
     let mut fl_w_perm = vec![0.0f32; PATCH_DIM * MODEL_DIM];
     let mut fl_b_perm = vec![0.0f32; PATCH_DIM];
     for p0 in 0..2 {
@@ -1066,112 +699,31 @@ fn convert_backbone_gpu(raw: &RawSet<'_>, output_path: &Path, cancel: &AtomicBoo
             }
         }
     }
-    insert_f16(
-        &mut out,
+    insert_bf16_raw(
+        &mut gpu,
         "final_layer.adaln.weight",
-        vec![TIME_EMB_DIM, MODEL_DIM],
-        &transpose_2d(&fl_ada_w, MODEL_DIM, TIME_EMB_DIM),
+        vec![MODEL_DIM, TIME_EMB_DIM],
+        fl_ada_w,
     );
-    insert_f16(
-        &mut out,
+    insert_bf16_raw(
+        &mut gpu,
         "final_layer.adaln.bias",
         vec![MODEL_DIM],
-        &fl_ada_b,
+        fl_ada_b,
     );
-    insert_packed_nk(
-        &mut out,
+    insert_bf16_f32(
+        &mut gpu,
         "final_layer.linear.weight",
+        vec![PATCH_DIM, MODEL_DIM],
         &fl_w_perm,
-        MODEL_DIM,
-        PATCH_DIM,
     );
-    insert_f16(
-        &mut out,
+    insert_bf16_f32(
+        &mut gpu,
         "final_layer.linear.bias",
         vec![PATCH_DIM],
         &fl_b_perm,
     );
-    save_packed(&out, output_path)
-}
-fn convert_backbone_npu(raw: &RawSet<'_>, output_path: &Path, cancel: &AtomicBool) -> bool {
-    let pfx = ["", "model.diffusion_model."];
-    let mut out = PackedMap::new();
-    for i in 0..MAIN_LAYERS {
-        if cancel.load(Ordering::Acquire) {
-            return false;
-        }
-        let p = format!("layers.{i}");
-        let (_, wq) = raw.read_f32(&find_key_set(
-            raw,
-            &pfx,
-            &format!("{p}.attention.to_q.weight"),
-        ));
-        let (_, wk) = raw.read_f32(&find_key_set(
-            raw,
-            &pfx,
-            &format!("{p}.attention.to_k.weight"),
-        ));
-        let (_, wv) = raw.read_f32(&find_key_set(
-            raw,
-            &pfx,
-            &format!("{p}.attention.to_v.weight"),
-        ));
-        let (_, wo) = raw.read_f32(&find_key_set(
-            raw,
-            &pfx,
-            &format!("{p}.attention.to_out.0.weight"),
-        ));
-        let (_, w1) = raw.read_f32(&find_key_set(
-            raw,
-            &pfx,
-            &format!("{p}.feed_forward.w1.weight"),
-        ));
-        let (_, w3) = raw.read_f32(&find_key_set(
-            raw,
-            &pfx,
-            &format!("{p}.feed_forward.w3.weight"),
-        ));
-        let (_, w2) = raw.read_f32(&find_key_set(
-            raw,
-            &pfx,
-            &format!("{p}.feed_forward.w2.weight"),
-        ));
-        let mut wqkv = Vec::with_capacity(MODEL_QKV_DIM * MODEL_DIM);
-        wqkv.extend_from_slice(&wq);
-        wqkv.extend_from_slice(&wk);
-        wqkv.extend_from_slice(&wv);
-        insert_bf16(
-            &mut out,
-            format!("{p}.attn.qkv.weight"),
-            vec![MODEL_DIM, MODEL_QKV_DIM],
-            &transpose_2d(&wqkv, MODEL_QKV_DIM, MODEL_DIM),
-        );
-        insert_bf16(
-            &mut out,
-            format!("{p}.attn.out.weight"),
-            vec![MODEL_DIM, MODEL_DIM],
-            &transpose_2d(&wo, MODEL_DIM, MODEL_DIM),
-        );
-        insert_bf16(
-            &mut out,
-            format!("{p}.ffn.w1.weight"),
-            vec![MODEL_DIM, MODEL_FFN_DIM],
-            &transpose_2d(&w1, MODEL_FFN_DIM, MODEL_DIM),
-        );
-        insert_bf16(
-            &mut out,
-            format!("{p}.ffn.w3.weight"),
-            vec![MODEL_DIM, MODEL_FFN_DIM],
-            &transpose_2d(&w3, MODEL_FFN_DIM, MODEL_DIM),
-        );
-        insert_bf16(
-            &mut out,
-            format!("{p}.ffn.w2.weight"),
-            vec![MODEL_FFN_DIM, MODEL_DIM],
-            &transpose_2d(&w2, MODEL_DIM, MODEL_FFN_DIM),
-        );
-    }
-    save_packed(&out, output_path)
+    save_packed(&gpu, gpu_path) && save_packed(&npu, npu_path)
 }
 fn convert_decoder(input_path: &Path, output_path: &Path) -> bool {
     let Ok(raw_bytes) = read(input_path) else {
@@ -1185,205 +737,164 @@ fn convert_decoder(input_path: &Path, output_path: &Path) -> bool {
         .iter()
         .any(|p| raw.has(&format!("{p}decoder.up_blocks.0.resnets.0.conv1.weight")));
     let mut out = PackedMap::new();
-    let get_wb = |diff_key: &str, ldm_key: &str| -> (Vec<usize>, Vec<f32>, Vec<f32>) {
+    let get_wb = |diff_key: &str, ldm_key: &str| -> Option<(Vec<usize>, Vec<u8>, Vec<u8>)> {
         let base = if is_diffusers { diff_key } else { ldm_key };
-        let (ws, w) = raw.read_f32(&find_key(&raw, &pfx, &format!("{base}.weight")));
-        let (_, b) = raw.read_f32(&find_key(&raw, &pfx, &format!("{base}.bias")));
-        (ws, w, b)
+        let (ws, bw) = decode_bf16_bytes(&raw.find(&pfx, &format!("{base}.weight"))?)?;
+        let (_, bb) = decode_bf16_bytes(&raw.find(&pfx, &format!("{base}.bias"))?)?;
+        Some((ws, bw, bb))
     };
-    let add_conv3x3 = |out: &mut PackedMap, name: &str, diff_key: &str, ldm_key: &str| {
-        let (ws, w, b) = get_wb(diff_key, ldm_key);
-        let (f_out, c_in) = (ws[0], ws[1]);
-        let mut w_perm = vec![0.0f32; 9 * c_in * f_out];
-        for f in 0..f_out {
-            for c in 0..c_in {
-                for kh in 0..3 {
-                    for kw in 0..3 {
-                        let src = ((f * c_in + c) * 3 + kh) * 3 + kw;
-                        let dst = (((kh * 3 + kw) * c_in + c) * f_out) + f;
-                        w_perm[dst] = w[src];
-                    }
-                }
-            }
+    let add_conv = |out: &mut PackedMap, name: &str, diff_key: &str, ldm_key: &str| -> Option<()> {
+        let (ws, bw, bb) = get_wb(diff_key, ldm_key)?;
+        let f_out = ws[0];
+        insert_bf16_raw(out, format!("{name}.weight"), ws, bw);
+        insert_bf16_raw(out, format!("{name}.bias"), vec![f_out], bb);
+        Some(())
+    };
+    let add_gn = |out: &mut PackedMap, name: &str, diff_key: &str, ldm_key: &str| -> Option<()> {
+        let (ws, bw, bb) = get_wb(diff_key, ldm_key)?;
+        insert_bf16_raw(out, format!("{name}.gamma"), ws.clone(), bw);
+        insert_bf16_raw(out, format!("{name}.beta"), ws, bb);
+        Some(())
+    };
+    let pack = (|| -> Option<()> {
+        add_conv(&mut out, "conv_in", "decoder.conv_in", "decoder.conv_in")?;
+        for (idx, bname) in [(0, "mid.block_1"), (1, "mid.block_2")] {
+            let ldm = if idx == 0 {
+                "decoder.mid.block_1"
+            } else {
+                "decoder.mid.block_2"
+            };
+            add_gn(
+                &mut out,
+                &format!("{bname}.norm1"),
+                &format!("decoder.mid_block.resnets.{idx}.norm1"),
+                &format!("{ldm}.norm1"),
+            )?;
+            add_conv(
+                &mut out,
+                &format!("{bname}.conv1"),
+                &format!("decoder.mid_block.resnets.{idx}.conv1"),
+                &format!("{ldm}.conv1"),
+            )?;
+            add_gn(
+                &mut out,
+                &format!("{bname}.norm2"),
+                &format!("decoder.mid_block.resnets.{idx}.norm2"),
+                &format!("{ldm}.norm2"),
+            )?;
+            add_conv(
+                &mut out,
+                &format!("{bname}.conv2"),
+                &format!("decoder.mid_block.resnets.{idx}.conv2"),
+                &format!("{ldm}.conv2"),
+            )?;
         }
-        out.insert(
-            format!("{name}.weight"),
-            (
-                Dtype::F16,
-                vec![9 * c_in, f_out],
-                pack_b_tiles_16x16(&w_perm, 9 * c_in, f_out),
-            ),
-        );
-        insert_f16(out, format!("{name}.bias"), vec![f_out], &b);
-    };
-    let add_conv1x1 = |out: &mut PackedMap, name: &str, diff_key: &str, ldm_key: &str| {
-        let (ws, w, b) = get_wb(diff_key, ldm_key);
-        insert_packed_nk(out, format!("{name}.weight"), &w, ws[1], ws[0]);
-        insert_f16(out, format!("{name}.bias"), vec![ws[0]], &b);
-    };
-    let add_gn = |out: &mut PackedMap, name: &str, diff_key: &str, ldm_key: &str| {
-        let (ws, w, b) = get_wb(diff_key, ldm_key);
-        insert_f16(out, format!("{name}.gamma"), ws.clone(), &w);
-        insert_f16(out, format!("{name}.beta"), ws, &b);
-    };
-    add_conv3x3(&mut out, "conv_in", "decoder.conv_in", "decoder.conv_in");
-    add_gn(
-        &mut out,
-        "mid.block_1.norm1",
-        "decoder.mid_block.resnets.0.norm1",
-        "decoder.mid.block_1.norm1",
-    );
-    add_conv3x3(
-        &mut out,
-        "mid.block_1.conv1",
-        "decoder.mid_block.resnets.0.conv1",
-        "decoder.mid.block_1.conv1",
-    );
-    add_gn(
-        &mut out,
-        "mid.block_1.norm2",
-        "decoder.mid_block.resnets.0.norm2",
-        "decoder.mid.block_1.norm2",
-    );
-    add_conv3x3(
-        &mut out,
-        "mid.block_1.conv2",
-        "decoder.mid_block.resnets.0.conv2",
-        "decoder.mid.block_1.conv2",
-    );
-    add_gn(
-        &mut out,
-        "mid.attn.norm",
-        "decoder.mid_block.attentions.0.group_norm",
-        "decoder.mid.attn_1.norm",
-    );
-    let (_, wq, bq) = get_wb(
-        "decoder.mid_block.attentions.0.to_q",
-        "decoder.mid.attn_1.q",
-    );
-    let (_, wk, bk) = get_wb(
-        "decoder.mid_block.attentions.0.to_k",
-        "decoder.mid.attn_1.k",
-    );
-    let (_, wv, bv) = get_wb(
-        "decoder.mid_block.attentions.0.to_v",
-        "decoder.mid.attn_1.v",
-    );
-    let mut qkv_w = Vec::with_capacity(1536 * 512);
-    qkv_w.extend_from_slice(&wq);
-    qkv_w.extend_from_slice(&wk);
-    qkv_w.extend_from_slice(&wv);
-    let mut qkv_b = Vec::with_capacity(1536);
-    qkv_b.extend_from_slice(&bq);
-    qkv_b.extend_from_slice(&bk);
-    qkv_b.extend_from_slice(&bv);
-    insert_packed_nk(&mut out, "mid.attn.qkv.weight", &qkv_w, 512, 1536);
-    insert_f16(&mut out, "mid.attn.qkv.bias", vec![1536], &qkv_b);
-    add_conv1x1(
-        &mut out,
-        "mid.attn.proj_out",
-        "decoder.mid_block.attentions.0.to_out.0",
-        "decoder.mid.attn_1.proj_out",
-    );
-    add_gn(
-        &mut out,
-        "mid.block_2.norm1",
-        "decoder.mid_block.resnets.1.norm1",
-        "decoder.mid.block_2.norm1",
-    );
-    add_conv3x3(
-        &mut out,
-        "mid.block_2.conv1",
-        "decoder.mid_block.resnets.1.conv1",
-        "decoder.mid.block_2.conv1",
-    );
-    add_gn(
-        &mut out,
-        "mid.block_2.norm2",
-        "decoder.mid_block.resnets.1.norm2",
-        "decoder.mid.block_2.norm2",
-    );
-    add_conv3x3(
-        &mut out,
-        "mid.block_2.conv2",
-        "decoder.mid_block.resnets.1.conv2",
-        "decoder.mid.block_2.conv2",
-    );
-    for up_idx in 0..4 {
-        let ldm_up_idx = 3 - up_idx;
-        for res_idx in 0..3 {
-            let p_diff = format!("decoder.up_blocks.{up_idx}.resnets.{res_idx}");
-            let p_ldm = format!("decoder.up.{ldm_up_idx}.block.{res_idx}");
-            let prefix = format!("up.{up_idx}.res.{res_idx}");
-            add_gn(
-                &mut out,
-                &format!("{prefix}.norm1"),
-                &format!("{p_diff}.norm1"),
-                &format!("{p_ldm}.norm1"),
-            );
-            add_conv3x3(
-                &mut out,
-                &format!("{prefix}.conv1"),
-                &format!("{p_diff}.conv1"),
-                &format!("{p_ldm}.conv1"),
-            );
-            add_gn(
-                &mut out,
-                &format!("{prefix}.norm2"),
-                &format!("{p_diff}.norm2"),
-                &format!("{p_ldm}.norm2"),
-            );
-            add_conv3x3(
-                &mut out,
-                &format!("{prefix}.conv2"),
-                &format!("{p_diff}.conv2"),
-                &format!("{p_ldm}.conv2"),
-            );
-            if (up_idx == 2 || up_idx == 3) && res_idx == 0 {
-                add_conv1x1(
+        add_gn(
+            &mut out,
+            "mid.attn.norm",
+            "decoder.mid_block.attentions.0.group_norm",
+            "decoder.mid.attn_1.norm",
+        )?;
+        let (_, bq, bbq) = get_wb(
+            "decoder.mid_block.attentions.0.to_q",
+            "decoder.mid.attn_1.q",
+        )?;
+        let (_, bk, bbk) = get_wb(
+            "decoder.mid_block.attentions.0.to_k",
+            "decoder.mid.attn_1.k",
+        )?;
+        let (_, bv, bbv) = get_wb(
+            "decoder.mid_block.attentions.0.to_v",
+            "decoder.mid.attn_1.v",
+        )?;
+        let mut qkv_w = Vec::with_capacity(1536 * 512 * 2);
+        qkv_w.extend_from_slice(&bq);
+        qkv_w.extend_from_slice(&bk);
+        qkv_w.extend_from_slice(&bv);
+        let mut qkv_b = Vec::with_capacity(1536 * 2);
+        qkv_b.extend_from_slice(&bbq);
+        qkv_b.extend_from_slice(&bbk);
+        qkv_b.extend_from_slice(&bbv);
+        insert_bf16_raw(&mut out, "mid.attn.qkv.weight", vec![1536, 512], qkv_w);
+        insert_bf16_raw(&mut out, "mid.attn.qkv.bias", vec![1536], qkv_b);
+        add_conv(
+            &mut out,
+            "mid.attn.proj_out",
+            "decoder.mid_block.attentions.0.to_out.0",
+            "decoder.mid.attn_1.proj_out",
+        )?;
+        for up_idx in 0..4 {
+            let ldm_up = 3 - up_idx;
+            for res_idx in 0..3 {
+                let pd = format!("decoder.up_blocks.{up_idx}.resnets.{res_idx}");
+                let pl = format!("decoder.up.{ldm_up}.block.{res_idx}");
+                let p = format!("up.{up_idx}.res.{res_idx}");
+                add_gn(
                     &mut out,
-                    &format!("{prefix}.conv_shortcut"),
-                    &format!("{p_diff}.conv_shortcut"),
-                    &format!("{p_ldm}.nin_shortcut"),
-                );
-            }
-        }
-        if up_idx < 3 {
-            add_conv3x3(
-                &mut out,
-                &format!("up.{up_idx}.upsample_conv"),
-                &format!("decoder.up_blocks.{up_idx}.upsamplers.0.conv"),
-                &format!("decoder.up.{ldm_up_idx}.upsample.conv"),
-            );
-        }
-    }
-    add_gn(
-        &mut out,
-        "norm_out",
-        "decoder.conv_norm_out",
-        "decoder.norm_out",
-    );
-    let (_, w_out, mut b_out) = get_wb("decoder.conv_out", "decoder.conv_out");
-    let mut w_out_perm = vec![0.0f32; 3 * 3 * 3 * 128];
-    for f in 0..3 {
-        let dst_f = 2 - f;
-        for c in 0..128 {
-            for kh in 0..3 {
-                for kw in 0..3 {
-                    let src = ((f * 128 + c) * 3 + kh) * 3 + kw;
-                    let dst = (((dst_f * 3 + kh) * 3 + kw) * 128) + c;
-                    w_out_perm[dst] = w_out[src] * 127.5;
+                    &format!("{p}.norm1"),
+                    &format!("{pd}.norm1"),
+                    &format!("{pl}.norm1"),
+                )?;
+                add_conv(
+                    &mut out,
+                    &format!("{p}.conv1"),
+                    &format!("{pd}.conv1"),
+                    &format!("{pl}.conv1"),
+                )?;
+                add_gn(
+                    &mut out,
+                    &format!("{p}.norm2"),
+                    &format!("{pd}.norm2"),
+                    &format!("{pl}.norm2"),
+                )?;
+                add_conv(
+                    &mut out,
+                    &format!("{p}.conv2"),
+                    &format!("{pd}.conv2"),
+                    &format!("{pl}.conv2"),
+                )?;
+                if (up_idx == 2 || up_idx == 3) && res_idx == 0 {
+                    add_conv(
+                        &mut out,
+                        &format!("{p}.conv_shortcut"),
+                        &format!("{pd}.conv_shortcut"),
+                        &format!("{pl}.nin_shortcut"),
+                    )?;
                 }
             }
+            if up_idx < 3 {
+                add_conv(
+                    &mut out,
+                    &format!("up.{up_idx}.upsample_conv"),
+                    &format!("decoder.up_blocks.{up_idx}.upsamplers.0.conv"),
+                    &format!("decoder.up.{ldm_up}.upsample.conv"),
+                )?;
+            }
         }
-    }
-    b_out.swap(0, 2);
-    for v in &mut b_out {
-        *v = *v * 127.5 + 127.5;
-    }
-    insert_f16(&mut out, "conv_out.weight", vec![3, 3, 3, 128], &w_out_perm);
-    insert_f16(&mut out, "conv_out.bias", vec![3], &b_out);
-    save_packed(&out, output_path)
+        add_gn(
+            &mut out,
+            "norm_out",
+            "decoder.conv_norm_out",
+            "decoder.norm_out",
+        )?;
+        let (_, w_out) = decode_f32(&raw.find(&pfx, "decoder.conv_out.weight")?)?;
+        let (_, mut b_out) = decode_f32(&raw.find(&pfx, "decoder.conv_out.bias")?)?;
+        let mut w_bgr = vec![0.0f32; 3 * 128 * 3 * 3];
+        for f in 0..3 {
+            let dst_f = 2 - f;
+            for idx in 0..(128 * 3 * 3) {
+                w_bgr[dst_f * (128 * 3 * 3) + idx] = w_out[f * (128 * 3 * 3) + idx] * 127.5;
+            }
+        }
+        b_out.swap(0, 2);
+        for v in &mut b_out {
+            *v = *v * 127.5 + 127.5;
+        }
+        insert_bf16_f32(&mut out, "conv_out.weight", vec![3, 128, 3, 3], &w_bgr);
+        insert_bf16_f32(&mut out, "conv_out.bias", vec![3], &b_out);
+        Some(())
+    })();
+    pack.is_some() && save_packed(&out, output_path)
 }
 fn find_local(filename: &str, raw_dirs: &[PathBuf]) -> Option<PathBuf> {
     let basename = Path::new(filename).file_name()?;
@@ -1477,7 +988,7 @@ pub fn ensure_weights(
         ) else {
             return false;
         };
-        on_status("Packing encoder (1/4)...");
+        on_status("Packing encoder BF16 (1/4)...");
         if !convert_encoder(&shards, &enc_out, cancel) {
             return false;
         }
@@ -1507,17 +1018,9 @@ pub fn ensure_weights(
         let Some(raw) = RawSet::from_buffers(&buffers) else {
             return false;
         };
-        if !bb_gpu_out.exists() {
-            on_status("Packing backbone GPU (2/4)...");
-            if !convert_backbone_gpu(&raw, &bb_gpu_out, cancel) {
-                return false;
-            }
-        }
-        if !bb_npu_out.exists() {
-            on_status("Packing backbone NPU (3/4)...");
-            if !convert_backbone_npu(&raw, &bb_npu_out, cancel) {
-                return false;
-            }
+        on_status("Packing backbone 50/50 BF16+BFP16 (2-3/4)...");
+        if !convert_backbone(&raw, &bb_gpu_out, &bb_npu_out, cancel) {
+            return false;
         }
     }
     if !dec_out.exists() {
@@ -1532,7 +1035,7 @@ pub fn ensure_weights(
         ) else {
             return false;
         };
-        on_status("Packing decoder (4/4)...");
+        on_status("Packing decoder BF16 (4/4)...");
         if !convert_decoder(&src, &dec_out) {
             return false;
         }

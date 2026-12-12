@@ -44,12 +44,20 @@ pub const ROPE_T_OFFSET: u32 = 257;
 pub const DECODER_ARENA_BYTES: usize = IMG_SIZE * IMG_SIZE * 256 * 2;
 pub const DECODER_QKV_BYTES: usize = LATENT_H * LATENT_W * 1536 * 2;
 pub const TILE_ALIGN: usize = 128;
+pub const BFP16_BLOCK: usize = 8;
+pub const BFP16_BLOCK_BYTES: usize = 9;
+pub const RIDGE_FLOPS_PER_BYTE: usize = 512;
 pub const WEIGHT_FILES: [&str; 4] = [
     "encoder.safetensors",
     "backbone_gpu.safetensors",
     "backbone_npu.safetensors",
     "decoder.safetensors",
 ];
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ComputeRoute {
+    GpuOnly,
+    Split5050,
+}
 #[derive(Clone, Copy)]
 pub struct TileSplit {
     pub gpu_offset: usize,
@@ -68,12 +76,37 @@ pub const fn split_dim(total: usize, npu_num: usize, npu_den: usize, align: usiz
         npu_len,
     }
 }
-pub const SPLIT_UNIFIED_M: TileSplit = split_dim(UNIFIED_TOKENS, 1, 3, TILE_ALIGN);
-pub const SPLIT_PATCH_M: TileSplit = split_dim(PATCH_TOKENS, 1, 3, TILE_ALIGN);
-pub const SPLIT_QKV_N: TileSplit = split_dim(MODEL_QKV_DIM, 1, 3, TILE_ALIGN);
-pub const SPLIT_FFN_N: TileSplit = split_dim(MODEL_FFN_DIM, 1, 3, TILE_ALIGN);
-pub const SPLIT_MODEL_N: TileSplit = split_dim(MODEL_DIM, 1, 3, TILE_ALIGN);
-pub const SPLIT_TEXT_FFN_N: TileSplit = split_dim(TEXT_FFN_DIM, 1, 3, TILE_ALIGN);
+pub const fn bfp16_bytes(elems: usize) -> usize {
+    (elems / BFP16_BLOCK) * BFP16_BLOCK_BYTES
+}
+pub const fn route_gemm(m: usize, k: usize, n: usize, repeats: usize) -> ComputeRoute {
+    if repeats <= 1 {
+        return ComputeRoute::GpuOnly;
+    }
+    let flops = 2 * m * k * n;
+    let bytes = (m * k + k * n + m * n) * 2;
+    if flops / bytes >= RIDGE_FLOPS_PER_BYTE {
+        ComputeRoute::Split5050
+    } else {
+        ComputeRoute::GpuOnly
+    }
+}
+pub const ROUTE_ENCODER_FFN: ComputeRoute = route_gemm(TEXT_TOKENS, TEXT_DIM, TEXT_FFN_DIM, 1);
+pub const ROUTE_NOISE_FFN: ComputeRoute = route_gemm(PATCH_TOKENS, MODEL_DIM, MODEL_FFN_DIM, STEPS);
+pub const ROUTE_MAIN_QKV: ComputeRoute =
+    route_gemm(UNIFIED_TOKENS, MODEL_DIM, MODEL_QKV_DIM, STEPS);
+pub const ROUTE_MAIN_FFN: ComputeRoute =
+    route_gemm(UNIFIED_TOKENS, MODEL_DIM, MODEL_FFN_DIM, STEPS);
+pub const SPLIT_HEADS: TileSplit = split_dim(MODEL_HEADS, 1, 2, 1);
+pub const SPLIT_MODEL_N: TileSplit = TileSplit {
+    gpu_offset: 0,
+    gpu_len: SPLIT_HEADS.gpu_len * MODEL_HEAD_DIM,
+    npu_offset: SPLIT_HEADS.npu_offset * MODEL_HEAD_DIM,
+    npu_len: SPLIT_HEADS.npu_len * MODEL_HEAD_DIM,
+};
+pub const SPLIT_FFN_N: TileSplit = split_dim(MODEL_FFN_DIM, 1, 2, TILE_ALIGN);
+pub const SPLIT_UNIFIED_M: TileSplit = split_dim(UNIFIED_TOKENS, 1, 2, TILE_ALIGN);
+pub const SPLIT_PATCH_M: TileSplit = split_dim(PATCH_TOKENS, 1, 2, TILE_ALIGN);
 pub const SIGMAS: [f32; STEPS + 1] = {
     let mut out = [0.0f32; STEPS + 1];
     let mut i = 0;
