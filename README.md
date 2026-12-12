@@ -1,4 +1,4 @@
-# halodiffuse DEPRECATED!!!
+# halodiffuse
 
 ---
 
