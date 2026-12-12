@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod engine;
+mod install;
+mod tokenizer;
 use engine::{Engine, Frame, IMG_BYTES, IMG_SIZE, IMG_STRIDE, STEPS};
 use std::cell::Cell;
 use std::ffi::{OsString, c_void};
@@ -204,6 +206,10 @@ struct Cmd {
     kind: CmdKind,
 }
 enum Evt {
+    Status {
+        seq: u64,
+        title: Vec<u16>,
+    },
     Step {
         seq: u64,
         step: u8,
@@ -231,6 +237,7 @@ struct App {
     ready: Cell<bool>,
     phase: Cell<Phase>,
     step: Cell<u8>,
+    status_w: Cell<Option<Vec<u16>>>,
     displayed: Cell<Option<Frame>>,
     last_frame: Cell<Option<Frame>>,
     op_seq: Cell<u64>,
@@ -271,19 +278,28 @@ impl App {
     fn apply_ui(&self) {
         let phase = self.phase.get();
         let ready = self.ready.get();
-        let title_ptr = match phase {
-            Phase::Initializing => w!(concat!(env!("CARGO_PKG_NAME"), ": Initializing...")),
-            Phase::Generating => {
-                STEP_TITLES[(self.step.get() as usize).min(STEPS) * STEP_STRIDE..].as_ptr()
-            }
-            Phase::Cancelling => w!(concat!(env!("CARGO_PKG_NAME"), ": Cancelling...")),
-            Phase::Closing => w!(concat!(env!("CARGO_PKG_NAME"), ": Closing...")),
-            Phase::Idle if ready => w!(env!("CARGO_PKG_NAME")),
-            Phase::Idle => w!(concat!(env!("CARGO_PKG_NAME"), ": Initialization failed")),
-        };
         let read_only = phase != Phase::Idle || !ready;
+        if phase == Phase::Initializing {
+            let dyn_title = self.status_w.take();
+            let ptr = dyn_title.as_ref().map_or_else(
+                || w!(concat!(env!("CARGO_PKG_NAME"), ": Initializing...")),
+                |v| v.as_ptr(),
+            );
+            unsafe { SetWindowTextW(self.hwnd, ptr) };
+            self.status_w.set(dyn_title);
+        } else {
+            let title_ptr = match phase {
+                Phase::Generating => {
+                    STEP_TITLES[(self.step.get() as usize).min(STEPS) * STEP_STRIDE..].as_ptr()
+                }
+                Phase::Cancelling => w!(concat!(env!("CARGO_PKG_NAME"), ": Cancelling...")),
+                Phase::Closing => w!(concat!(env!("CARGO_PKG_NAME"), ": Closing...")),
+                Phase::Idle if ready => w!(env!("CARGO_PKG_NAME")),
+                _ => w!(concat!(env!("CARGO_PKG_NAME"), ": Initialization failed")),
+            };
+            unsafe { SetWindowTextW(self.hwnd, title_ptr) };
+        }
         unsafe {
-            SetWindowTextW(self.hwnd, title_ptr);
             SendMessageW(self.edit, EM_SETREADONLY, usize::from(read_only), 0);
             InvalidateRect(self.edit, null(), 0);
         }
@@ -306,6 +322,7 @@ impl App {
         let cancel = Arc::new(AtomicBool::new(false));
         self.phase.set(phase);
         self.step.set(0);
+        self.status_w.set(None);
         self.cancel.set(Some(Arc::clone(&cancel)));
         if let Some(tx) = self.cmd_tx.take() {
             let _ = tx.send(Cmd { seq, cancel, kind });
@@ -356,6 +373,12 @@ impl App {
         while let Ok(evt) = self.evt_rx.try_recv() {
             let cur_seq = self.op_seq.get();
             match evt {
+                Evt::Status { seq, title }
+                    if seq == cur_seq && self.phase.get() == Phase::Initializing =>
+                {
+                    self.status_w.set(Some(title));
+                    ui_dirty = true;
+                }
                 Evt::Step { seq, step, preview }
                     if seq == cur_seq && self.phase.get() == Phase::Generating =>
                 {
@@ -369,6 +392,7 @@ impl App {
                 Evt::Ready { seq, ok } if seq == cur_seq => {
                     self.ready.set(ok);
                     self.phase.set(Phase::Idle);
+                    self.status_w.set(None);
                     self.cancel.set(None);
                     focus_edit = ok;
                     ui_dirty = true;
@@ -447,7 +471,7 @@ impl App {
                     FillRect(hdc, &raw const top, self.bg_brush.0);
                     FillRect(hdc, &raw const bottom, self.bg_brush.0);
                 }
-                SetStretchBltMode(hdc, HALFTONE);
+                SetStretchBltMode(hdc, HALFTONE as i32);
                 SetBrushOrgEx(hdc, 0, 0, null_mut());
                 StretchDIBits(
                     hdc,
@@ -628,7 +652,14 @@ fn spawn_worker(hwnd_raw: usize, cmd_rx: Receiver<Cmd>, evt_tx: Sender<Evt>) -> 
             let seq = cmd.seq;
             match cmd.kind {
                 CmdKind::Initialize => {
-                    let ok = engine.initialize(&data_dir, &cmd.cancel);
+                    let ok = engine.initialize(&data_dir, &cmd.cancel, &mut |status| {
+                        let title = format!("{APP_NAME}: {status}")
+                            .encode_utf16()
+                            .chain(Some(0))
+                            .collect();
+                        let _ = evt_tx.send(Evt::Status { seq, title });
+                        notify();
+                    });
                     let _ = evt_tx.send(Evt::Ready { seq, ok });
                 }
                 CmdKind::Generate { prompt, seed } => {
@@ -835,6 +866,7 @@ fn main() {
         ready: Cell::new(false),
         phase: Cell::new(Phase::Initializing),
         step: Cell::new(0),
+        status_w: Cell::new(None),
         displayed: Cell::new(None),
         last_frame: Cell::new(None),
         op_seq: Cell::new(0),

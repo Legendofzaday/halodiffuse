@@ -1,4 +1,6 @@
 #![allow(dead_code)]
+use crate::install;
+use crate::tokenizer::PromptTokenizer;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -42,9 +44,10 @@ pub const ROPE_T_OFFSET: u32 = 257;
 pub const DECODER_ARENA_BYTES: usize = IMG_SIZE * IMG_SIZE * 256 * 2;
 pub const DECODER_QKV_BYTES: usize = LATENT_H * LATENT_W * 1536 * 2;
 pub const TILE_ALIGN: usize = 128;
-pub const WEIGHT_FILES: [&str; 3] = [
+pub const WEIGHT_FILES: [&str; 4] = [
     "encoder.safetensors",
-    "backbone.safetensors",
+    "backbone_gpu.safetensors",
+    "backbone_npu.safetensors",
     "decoder.safetensors",
 ];
 #[derive(Clone, Copy)]
@@ -100,21 +103,37 @@ pub const DT: [f32; STEPS] = {
     out
 };
 pub type Frame = Arc<[u8]>;
-pub struct Engine;
+pub struct Engine {
+    tokenizer: Option<PromptTokenizer>,
+}
 impl Engine {
     pub const fn new() -> Self {
-        Self
+        Self { tokenizer: None }
     }
-    pub fn initialize(&mut self, _data_dir: &Path, _cancel: &AtomicBool) -> bool {
+    pub fn initialize(
+        &mut self,
+        data_dir: &Path,
+        cancel: &AtomicBool,
+        on_status: &mut dyn FnMut(&str),
+    ) -> bool {
+        if !install::ensure_weights(data_dir, cancel, on_status) {
+            return false;
+        }
+        on_status("Loading tokenizer...");
+        let Some(tok) = PromptTokenizer::new() else {
+            return false;
+        };
+        self.tokenizer = Some(tok);
         true
     }
     pub fn generate(
         &mut self,
-        _prompt: &str,
+        prompt: &str,
         _seed: u64,
         _cancel: &AtomicBool,
         _on_step: &mut dyn FnMut(u8, Option<Frame>),
     ) -> Option<Frame> {
+        let (_token_ids, _valid_len) = self.tokenizer.as_ref()?.encode(prompt);
         None
     }
 }
