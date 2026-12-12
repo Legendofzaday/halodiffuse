@@ -8,13 +8,14 @@ use hf_hub::HFClientSync;
 use rayon::prelude::*;
 use safetensors::Dtype;
 use safetensors::tensor::{SafeTensors, TensorView, serialize_to_file};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{create_dir_all, read, read_to_string, remove_file, rename};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 const REPO_OWNER: &str = "Tongyi-MAI";
 const REPO_NAME: &str = "Z-Image-Turbo";
-type PackedMap = BTreeMap<String, (Dtype, Vec<usize>, Vec<u8>)>;
+type PackedMap<'a> = BTreeMap<String, (Dtype, Vec<usize>, Cow<'a, [u8]>)>;
 const fn f32_to_bf16(v: f32) -> u16 {
     let bits = v.to_bits();
     if (bits & 0x7FFF_FFFF) > 0x7F80_0000 {
@@ -22,6 +23,9 @@ const fn f32_to_bf16(v: f32) -> u16 {
     }
     let lsb = (bits >> 16) & 1;
     (bits.wrapping_add(0x7FFF + lsb) >> 16) as u16
+}
+const fn bf16_to_f32(lo: u8, hi: u8) -> f32 {
+    f32::from_bits((u16::from_le_bytes([lo, hi]) as u32) << 16)
 }
 const fn f16_to_f32(bits: u16) -> f32 {
     let sign = ((bits & 0x8000) as u32) << 16;
@@ -44,10 +48,13 @@ const fn f16_to_f32(bits: u16) -> f32 {
     }
     f32::from_bits(sign | ((exp + (127 - 15)) << 23) | (frac << 13))
 }
-fn pack_bfp16_block8(vals: &[f32; BFP16_BLOCK], dst: &mut [u8]) {
+fn pack_bf16_block8(src16: &[u8], dst9: &mut [u8]) {
+    let mut vals = [0.0f32; BFP16_BLOCK];
     let mut max_exp = 0u8;
     let mut max_abs = 0.0f32;
-    for &v in vals {
+    for j in 0..BFP16_BLOCK {
+        let v = bf16_to_f32(src16[j * 2], src16[j * 2 + 1]);
+        vals[j] = v;
         if v.is_finite() && v != 0.0 {
             let e = ((v.to_bits() >> 23) & 0xFF) as u8;
             if e > max_exp {
@@ -60,7 +67,7 @@ fn pack_bfp16_block8(vals: &[f32; BFP16_BLOCK], dst: &mut [u8]) {
         }
     }
     if max_exp == 0 {
-        dst[..BFP16_BLOCK_BYTES].fill(0);
+        dst9[..BFP16_BLOCK_BYTES].fill(0);
         return;
     }
     let mut shared_exp = max_exp;
@@ -69,22 +76,69 @@ fn pack_bfp16_block8(vals: &[f32; BFP16_BLOCK], dst: &mut [u8]) {
         shared_exp += 1;
         scale *= 0.5;
     }
-    dst[0] = shared_exp;
+    dst9[0] = shared_exp;
     for (j, &v) in vals.iter().enumerate() {
         let q = (v * scale).round_ties_even().clamp(-128.0, 127.0) as i8;
-        dst[1 + j] = q as u8;
+        dst9[1 + j] = q as u8;
     }
 }
-fn f32_to_bfp16_ebs8(vals: &[f32]) -> Option<Vec<u8>> {
-    if !vals.len().is_multiple_of(BFP16_BLOCK) {
+fn pack_bf16_slice_into(bf16_src: &[u8], dst: &mut [u8]) -> Option<()> {
+    let block_in = BFP16_BLOCK * 2;
+    if !bf16_src.len().is_multiple_of(block_in)
+        || dst.len() != (bf16_src.len() / block_in) * BFP16_BLOCK_BYTES
+    {
         return None;
     }
-    let mut out = vec![0u8; bfp16_bytes(vals.len())];
-    out.par_chunks_exact_mut(BFP16_BLOCK_BYTES)
-        .zip(vals.par_chunks_exact(BFP16_BLOCK))
-        .for_each(|(dst, src)| {
-            let block: [f32; BFP16_BLOCK] = src.try_into().unwrap();
-            pack_bfp16_block8(&block, dst);
+    dst.par_chunks_exact_mut(BFP16_BLOCK_BYTES)
+        .zip(bf16_src.par_chunks_exact(block_in))
+        .for_each(|(d, s)| pack_bf16_block8(s, d));
+    Some(())
+}
+fn bf16_rows_to_bfp16(
+    bf16_src: &[u8],
+    row_cols: usize,
+    start_row: usize,
+    num_rows: usize,
+) -> Option<Vec<u8>> {
+    if !row_cols.is_multiple_of(BFP16_BLOCK) {
+        return None;
+    }
+    let row_in = row_cols * 2;
+    let slice = bf16_src.get(start_row * row_in..(start_row + num_rows) * row_in)?;
+    let mut out = vec![0u8; num_rows * bfp16_bytes(row_cols)];
+    pack_bf16_slice_into(slice, &mut out)?;
+    Some(out)
+}
+fn bf16_cols_to_bfp16(
+    bf16_src: &[u8],
+    rows: usize,
+    total_cols: usize,
+    start_col: usize,
+    col_len: usize,
+) -> Option<Vec<u8>> {
+    if !col_len.is_multiple_of(BFP16_BLOCK) || start_col + col_len > total_cols {
+        return None;
+    }
+    let src_stride = total_cols * 2;
+    if bf16_src.len() < rows * src_stride {
+        return None;
+    }
+    let col_off = start_col * 2;
+    let col_in = col_len * 2;
+    let dst_stride = bfp16_bytes(col_len);
+    let block_in = BFP16_BLOCK * 2;
+    let mut out = vec![0u8; rows * dst_stride];
+    out.par_chunks_exact_mut(dst_stride)
+        .enumerate()
+        .for_each(|(r, dst_row)| {
+            let s_base = r * src_stride + col_off;
+            let src_row = &bf16_src[s_base..s_base + col_in];
+            for (d, s) in dst_row
+                .chunks_exact_mut(BFP16_BLOCK_BYTES)
+                .zip(src_row.chunks_exact(block_in))
+            {
+                pack_bf16_block8(s, d);
+            }
         });
     Some(out)
 }
@@ -113,19 +167,42 @@ fn decode_f32(view: &TensorView<'_>) -> Option<(Vec<usize>, Vec<f32>)> {
             .collect(),
         Dtype::BF16 => raw
             .par_chunks_exact(2)
-            .map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16))
+            .map(|c| bf16_to_f32(c[0], c[1]))
             .collect(),
         _ => return None,
     };
     Some((shape, vals))
 }
-fn decode_bf16_bytes(view: &TensorView<'_>) -> Option<(Vec<usize>, Vec<u8>)> {
+fn view_to_bf16<'a>(view: &TensorView<'a>) -> Option<(Vec<usize>, Cow<'a, [u8]>)> {
     let shape = view.shape().to_vec();
-    if view.dtype() == Dtype::BF16 {
-        return Some((shape, view.data().to_vec()));
+    match view.dtype() {
+        Dtype::BF16 => Some((shape, Cow::Borrowed(view.data()))),
+        Dtype::F32 => {
+            let raw = view.data();
+            let mut out = vec![0u8; (raw.len() / 4) * 2];
+            out.par_chunks_exact_mut(2)
+                .zip(raw.par_chunks_exact(4))
+                .for_each(|(d, c)| {
+                    let b = f32_to_bf16(f32::from_le_bytes([c[0], c[1], c[2], c[3]])).to_le_bytes();
+                    d[0] = b[0];
+                    d[1] = b[1];
+                });
+            Some((shape, Cow::Owned(out)))
+        }
+        Dtype::F16 => {
+            let raw = view.data();
+            let mut out = vec![0u8; raw.len()];
+            out.par_chunks_exact_mut(2)
+                .zip(raw.par_chunks_exact(2))
+                .for_each(|(d, c)| {
+                    let b = f32_to_bf16(f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).to_le_bytes();
+                    d[0] = b[0];
+                    d[1] = b[1];
+                });
+            Some((shape, Cow::Owned(out)))
+        }
+        _ => None,
     }
-    let (_, vals) = decode_f32(view)?;
-    Some((shape, f32_to_bf16_bytes(&vals)))
 }
 struct RawFile<'a>(SafeTensors<'a>);
 impl<'a> RawFile<'a> {
@@ -162,20 +239,27 @@ impl<'a> RawSet<'a> {
         None
     }
 }
-fn slice_rows_bytes(src: &[u8], row_bytes: usize, start: usize, len: usize) -> Vec<u8> {
-    src[start * row_bytes..(start + len) * row_bytes].to_vec()
+fn slice_rows_bytes<'a>(
+    src: &'a [u8],
+    row_bytes: usize,
+    start: usize,
+    len: usize,
+) -> Option<&'a [u8]> {
+    src.get(start * row_bytes..(start + len) * row_bytes)
 }
-fn slice_cols_bytes(
+fn slice_cols_bf16(
     src: &[u8],
     rows: usize,
     total_cols: usize,
     start: usize,
     len: usize,
-    elem_bytes: usize,
-) -> Vec<u8> {
-    let src_stride = total_cols * elem_bytes;
-    let dst_stride = len * elem_bytes;
-    let col_off = start * elem_bytes;
+) -> Option<Vec<u8>> {
+    if start + len > total_cols || src.len() < rows * total_cols * 2 {
+        return None;
+    }
+    let src_stride = total_cols * 2;
+    let dst_stride = len * 2;
+    let col_off = start * 2;
     let mut out = vec![0u8; rows * dst_stride];
     out.par_chunks_exact_mut(dst_stride)
         .enumerate()
@@ -183,50 +267,42 @@ fn slice_cols_bytes(
             let s = r * src_stride + col_off;
             dst_row.copy_from_slice(&src[s..s + dst_stride]);
         });
-    out
+    Some(out)
 }
-fn slice_cols_f32(
-    src: &[f32],
-    rows: usize,
-    total_cols: usize,
-    start: usize,
-    len: usize,
-) -> Vec<f32> {
-    let mut out = vec![0.0f32; rows * len];
-    out.par_chunks_exact_mut(len)
-        .enumerate()
-        .for_each(|(r, dst_row)| {
-            let s = r * total_cols + start;
-            dst_row.copy_from_slice(&src[s..s + len]);
-        });
-    out
-}
-fn insert_bf16_raw(out: &mut PackedMap, key: impl Into<String>, shape: Vec<usize>, bytes: Vec<u8>) {
+fn insert_bf16<'a>(
+    out: &mut PackedMap<'a>,
+    key: impl Into<String>,
+    shape: Vec<usize>,
+    bytes: Cow<'a, [u8]>,
+) {
     out.insert(key.into(), (Dtype::BF16, shape, bytes));
 }
-fn insert_bf16_f32(out: &mut PackedMap, key: impl Into<String>, shape: Vec<usize>, vals: &[f32]) {
-    out.insert(key.into(), (Dtype::BF16, shape, f32_to_bf16_bytes(vals)));
+fn insert_bf16_owned(
+    out: &mut PackedMap<'_>,
+    key: impl Into<String>,
+    shape: Vec<usize>,
+    bytes: Vec<u8>,
+) {
+    out.insert(key.into(), (Dtype::BF16, shape, Cow::Owned(bytes)));
 }
-fn insert_bfp16_f32(
-    out: &mut PackedMap,
+fn insert_bfp16(
+    out: &mut PackedMap<'_>,
     key: impl Into<String>,
     rows: usize,
     cols: usize,
-    vals: &[f32],
-) -> Option<()> {
-    let bytes = f32_to_bfp16_ebs8(vals)?;
+    bytes: Vec<u8>,
+) {
     out.insert(
         key.into(),
-        (Dtype::U8, vec![rows, bfp16_bytes(cols)], bytes),
+        (Dtype::U8, vec![rows, bfp16_bytes(cols)], Cow::Owned(bytes)),
     );
-    Some(())
 }
-fn save_packed(out: &PackedMap, path: &Path) -> bool {
+fn save_packed(out: &PackedMap<'_>, path: &Path) -> bool {
     let tmp = path.with_extension("safetensors.tmp");
     let Some(views): Option<Vec<(&str, TensorView<'_>)>> = out
         .iter()
         .map(|(k, (dtype, shape, bytes))| {
-            TensorView::new(*dtype, shape.clone(), bytes)
+            TensorView::new(*dtype, shape.clone(), bytes.as_ref())
                 .ok()
                 .map(|v| (k.as_str(), v))
         })
@@ -254,15 +330,18 @@ fn convert_encoder(paths: &[PathBuf], output_path: &Path, cancel: &AtomicBool) -
     let Some(raw) = RawSet::from_buffers(&buffers) else {
         return false;
     };
+    convert_encoder_inner(&raw, output_path, cancel)
+}
+fn convert_encoder_inner<'a>(raw: &RawSet<'a>, output_path: &Path, cancel: &AtomicBool) -> bool {
     let pfx = ["model.", ""];
-    let mut out = PackedMap::new();
+    let mut out: PackedMap<'a> = PackedMap::new();
     let Some((s, b)) = raw
         .find(&pfx, "embed_tokens.weight")
-        .and_then(|v| decode_bf16_bytes(&v))
+        .and_then(|v| view_to_bf16(&v))
     else {
         return false;
     };
-    insert_bf16_raw(&mut out, "embed_tokens.weight", s, b);
+    insert_bf16(&mut out, "embed_tokens.weight", s, b);
     for i in 0..TEXT_LAYERS {
         if cancel.load(Ordering::Acquire) {
             return false;
@@ -276,35 +355,27 @@ fn convert_encoder(paths: &[PathBuf], output_path: &Path, cancel: &AtomicBool) -
         ] {
             let Some((s, b)) = raw
                 .find(&pfx, &format!("{p}.{src}"))
-                .and_then(|v| decode_bf16_bytes(&v))
+                .and_then(|v| view_to_bf16(&v))
             else {
                 return false;
             };
-            insert_bf16_raw(&mut out, format!("{p}.{dst}"), s, b);
+            insert_bf16(&mut out, format!("{p}.{dst}"), s, b);
         }
-        let Some((_, bq)) = raw
-            .find(&pfx, &format!("{p}.self_attn.q_proj.weight"))
-            .and_then(|v| decode_bf16_bytes(&v))
-        else {
-            return false;
-        };
-        let Some((_, bk)) = raw
-            .find(&pfx, &format!("{p}.self_attn.k_proj.weight"))
-            .and_then(|v| decode_bf16_bytes(&v))
-        else {
-            return false;
-        };
-        let Some((_, bv)) = raw
-            .find(&pfx, &format!("{p}.self_attn.v_proj.weight"))
-            .and_then(|v| decode_bf16_bytes(&v))
-        else {
+        let (Some((_, bq)), Some((_, bk)), Some((_, bv))) = (
+            raw.find(&pfx, &format!("{p}.self_attn.q_proj.weight"))
+                .and_then(|v| view_to_bf16(&v)),
+            raw.find(&pfx, &format!("{p}.self_attn.k_proj.weight"))
+                .and_then(|v| view_to_bf16(&v)),
+            raw.find(&pfx, &format!("{p}.self_attn.v_proj.weight"))
+                .and_then(|v| view_to_bf16(&v)),
+        ) else {
             return false;
         };
         let mut qkv = Vec::with_capacity(TEXT_QKV_DIM * TEXT_DIM * 2);
         qkv.extend_from_slice(&bq);
         qkv.extend_from_slice(&bk);
         qkv.extend_from_slice(&bv);
-        insert_bf16_raw(
+        insert_bf16_owned(
             &mut out,
             format!("{p}.attn.qkv.weight"),
             vec![TEXT_QKV_DIM, TEXT_DIM],
@@ -334,24 +405,24 @@ fn convert_encoder(paths: &[PathBuf], output_path: &Path, cancel: &AtomicBool) -
         ] {
             let Some((_, b)) = raw
                 .find(&pfx, &format!("{p}.{src}"))
-                .and_then(|v| decode_bf16_bytes(&v))
+                .and_then(|v| view_to_bf16(&v))
             else {
                 return false;
             };
-            insert_bf16_raw(&mut out, format!("{p}.{dst}"), shape, b);
+            insert_bf16(&mut out, format!("{p}.{dst}"), shape, b);
         }
     }
     save_packed(&out, output_path)
 }
-fn convert_backbone(
-    raw: &RawSet<'_>,
+fn convert_backbone<'a>(
+    raw: &RawSet<'a>,
     gpu_path: &Path,
     npu_path: &Path,
     cancel: &AtomicBool,
 ) -> bool {
     let pfx = ["", "model.diffusion_model."];
-    let mut gpu = PackedMap::new();
-    let mut npu = PackedMap::new();
+    let mut gpu: PackedMap<'a> = PackedMap::new();
+    let mut npu: PackedMap<'a> = PackedMap::new();
     for (name, shape_w, shape_b) in [
         (
             "t_embedder.mlp.0",
@@ -364,20 +435,16 @@ fn convert_backbone(
             vec![TIME_EMB_DIM],
         ),
     ] {
-        let Some((_, bw)) = raw
-            .find(&pfx, &format!("{name}.weight"))
-            .and_then(|v| decode_bf16_bytes(&v))
-        else {
+        let (Some((_, bw)), Some((_, bb))) = (
+            raw.find(&pfx, &format!("{name}.weight"))
+                .and_then(|v| view_to_bf16(&v)),
+            raw.find(&pfx, &format!("{name}.bias"))
+                .and_then(|v| view_to_bf16(&v)),
+        ) else {
             return false;
         };
-        let Some((_, bb)) = raw
-            .find(&pfx, &format!("{name}.bias"))
-            .and_then(|v| decode_bf16_bytes(&v))
-        else {
-            return false;
-        };
-        insert_bf16_raw(&mut gpu, format!("{name}.weight"), shape_w, bw);
-        insert_bf16_raw(&mut gpu, format!("{name}.bias"), shape_b, bb);
+        insert_bf16(&mut gpu, format!("{name}.weight"), shape_w, bw);
+        insert_bf16(&mut gpu, format!("{name}.bias"), shape_b, bb);
     }
     for (dst, src, shape) in [
         (
@@ -402,34 +469,38 @@ fn convert_backbone(
             vec![MODEL_DIM],
         ),
     ] {
-        let Some((_, b)) = raw.find(&pfx, src).and_then(|v| decode_bf16_bytes(&v)) else {
+        let Some((_, b)) = raw.find(&pfx, src).and_then(|v| view_to_bf16(&v)) else {
             return false;
         };
-        insert_bf16_raw(&mut gpu, dst, shape, b);
+        insert_bf16(&mut gpu, dst, shape, b);
     }
-    let Some((_, x_w_raw)) = raw
+    let Some((_, bx)) = raw
         .find(&pfx, "all_x_embedder.2-1.weight")
-        .and_then(|v| decode_f32(&v))
+        .and_then(|v| view_to_bf16(&v))
     else {
         return false;
     };
-    let mut x_w_perm = vec![0.0f32; MODEL_DIM * PATCH_DIM];
+    if bx.len() < MODEL_DIM * PATCH_DIM * 2 {
+        return false;
+    }
+    let mut x_perm = vec![0u8; MODEL_DIM * PATCH_DIM * 2];
     for row in 0..MODEL_DIM {
         for p0 in 0..2 {
             for p1 in 0..2 {
                 for c in 0..16 {
-                    let src_col = (p0 * 2 + p1) * 16 + c;
-                    let dst_col = (c * 2 + p0) * 2 + p1;
-                    x_w_perm[row * PATCH_DIM + dst_col] = x_w_raw[row * PATCH_DIM + src_col];
+                    let src_idx = (row * PATCH_DIM + (p0 * 2 + p1) * 16 + c) * 2;
+                    let dst_idx = (row * PATCH_DIM + (c * 2 + p0) * 2 + p1) * 2;
+                    x_perm[dst_idx] = bx[src_idx];
+                    x_perm[dst_idx + 1] = bx[src_idx + 1];
                 }
             }
         }
     }
-    insert_bf16_f32(
+    insert_bf16_owned(
         &mut gpu,
         "x_embedder.weight",
         vec![MODEL_DIM, PATCH_DIM],
-        &x_w_perm,
+        x_perm,
     );
     let mut pack_block = |p: &str,
                           modulated: bool,
@@ -444,195 +515,198 @@ fn convert_backbone(
             ("attn.norm_q", "attention.norm_q.weight"),
             ("attn.norm_k", "attention.norm_k.weight"),
         ] {
-            let (s, b) = decode_bf16_bytes(&raw.find(&pfx, &format!("{p}.{src}"))?)?;
-            insert_bf16_raw(&mut gpu, format!("{p}.{dst}"), s, b);
+            let (s, b) = view_to_bf16(&raw.find(&pfx, &format!("{p}.{src}"))?)?;
+            insert_bf16(&mut gpu, format!("{p}.{dst}"), s, b);
         }
         if modulated {
             let (_, aw) =
-                decode_bf16_bytes(&raw.find(&pfx, &format!("{p}.adaLN_modulation.0.weight"))?)?;
-            let (_, ab) =
-                decode_bf16_bytes(&raw.find(&pfx, &format!("{p}.adaLN_modulation.0.bias"))?)?;
-            insert_bf16_raw(
+                view_to_bf16(&raw.find(&pfx, &format!("{p}.adaLN_modulation.0.weight"))?)?;
+            let (_, ab) = view_to_bf16(&raw.find(&pfx, &format!("{p}.adaLN_modulation.0.bias"))?)?;
+            insert_bf16(
                 &mut gpu,
                 format!("{p}.adaln.weight"),
                 vec![ADALN_DIM, TIME_EMB_DIM],
                 aw,
             );
-            insert_bf16_raw(&mut gpu, format!("{p}.adaln.bias"), vec![ADALN_DIM], ab);
+            insert_bf16(&mut gpu, format!("{p}.adaln.bias"), vec![ADALN_DIM], ab);
         }
-        let (_, bq) = decode_bf16_bytes(&raw.find(&pfx, &format!("{p}.attention.to_q.weight"))?)?;
-        let (_, bk) = decode_bf16_bytes(&raw.find(&pfx, &format!("{p}.attention.to_k.weight"))?)?;
-        let (_, bv) = decode_bf16_bytes(&raw.find(&pfx, &format!("{p}.attention.to_v.weight"))?)?;
-        let (_, bo) =
-            decode_bf16_bytes(&raw.find(&pfx, &format!("{p}.attention.to_out.0.weight"))?)?;
+        let (_, bq) = view_to_bf16(&raw.find(&pfx, &format!("{p}.attention.to_q.weight"))?)?;
+        let (_, bk) = view_to_bf16(&raw.find(&pfx, &format!("{p}.attention.to_k.weight"))?)?;
+        let (_, bv) = view_to_bf16(&raw.find(&pfx, &format!("{p}.attention.to_v.weight"))?)?;
+        let (_, bo) = view_to_bf16(&raw.find(&pfx, &format!("{p}.attention.to_out.0.weight"))?)?;
         if split_attn {
             let row_b = MODEL_DIM * 2;
             let mut qkv_g = Vec::with_capacity(SPLIT_MODEL_N.gpu_len * 3 * row_b);
-            qkv_g.extend_from_slice(&slice_rows_bytes(
+            qkv_g.extend_from_slice(slice_rows_bytes(
                 &bq,
                 row_b,
                 SPLIT_MODEL_N.gpu_offset,
                 SPLIT_MODEL_N.gpu_len,
-            ));
-            qkv_g.extend_from_slice(&slice_rows_bytes(
+            )?);
+            qkv_g.extend_from_slice(slice_rows_bytes(
                 &bk,
                 row_b,
                 SPLIT_MODEL_N.gpu_offset,
                 SPLIT_MODEL_N.gpu_len,
-            ));
-            qkv_g.extend_from_slice(&slice_rows_bytes(
+            )?);
+            qkv_g.extend_from_slice(slice_rows_bytes(
                 &bv,
                 row_b,
                 SPLIT_MODEL_N.gpu_offset,
                 SPLIT_MODEL_N.gpu_len,
-            ));
-            insert_bf16_raw(
+            )?);
+            insert_bf16_owned(
                 &mut gpu,
                 format!("{p}.attn.qkv.weight"),
                 vec![SPLIT_MODEL_N.gpu_len * 3, MODEL_DIM],
                 qkv_g,
             );
-            let bo_g = slice_cols_bytes(
+            let bo_g = slice_cols_bf16(
                 &bo,
                 MODEL_DIM,
                 MODEL_DIM,
                 SPLIT_MODEL_N.gpu_offset,
                 SPLIT_MODEL_N.gpu_len,
-                2,
-            );
-            insert_bf16_raw(
+            )?;
+            insert_bf16_owned(
                 &mut gpu,
                 format!("{p}.attn.out.weight"),
                 vec![MODEL_DIM, SPLIT_MODEL_N.gpu_len],
                 bo_g,
             );
-            let (_, fq) = decode_f32(&raw.find(&pfx, &format!("{p}.attention.to_q.weight"))?)?;
-            let (_, fk) = decode_f32(&raw.find(&pfx, &format!("{p}.attention.to_k.weight"))?)?;
-            let (_, fv) = decode_f32(&raw.find(&pfx, &format!("{p}.attention.to_v.weight"))?)?;
-            let (_, fo) = decode_f32(&raw.find(&pfx, &format!("{p}.attention.to_out.0.weight"))?)?;
-            let mut qkv_n = Vec::with_capacity(SPLIT_MODEL_N.npu_len * 3 * MODEL_DIM);
-            qkv_n.extend_from_slice(&fq[SPLIT_MODEL_N.npu_offset * MODEL_DIM..]);
-            qkv_n.extend_from_slice(&fk[SPLIT_MODEL_N.npu_offset * MODEL_DIM..]);
-            qkv_n.extend_from_slice(&fv[SPLIT_MODEL_N.npu_offset * MODEL_DIM..]);
-            insert_bfp16_f32(
+            let chunk_out = SPLIT_MODEL_N.npu_len * bfp16_bytes(MODEL_DIM);
+            let mut qkv_n = vec![0u8; chunk_out * 3];
+            pack_bf16_slice_into(
+                slice_rows_bytes(&bq, row_b, SPLIT_MODEL_N.npu_offset, SPLIT_MODEL_N.npu_len)?,
+                &mut qkv_n[0..chunk_out],
+            )?;
+            pack_bf16_slice_into(
+                slice_rows_bytes(&bk, row_b, SPLIT_MODEL_N.npu_offset, SPLIT_MODEL_N.npu_len)?,
+                &mut qkv_n[chunk_out..chunk_out * 2],
+            )?;
+            pack_bf16_slice_into(
+                slice_rows_bytes(&bv, row_b, SPLIT_MODEL_N.npu_offset, SPLIT_MODEL_N.npu_len)?,
+                &mut qkv_n[chunk_out * 2..],
+            )?;
+            insert_bfp16(
                 &mut npu,
                 format!("{p}.attn.qkv.weight"),
                 SPLIT_MODEL_N.npu_len * 3,
                 MODEL_DIM,
-                &qkv_n,
-            )?;
-            let fo_n = slice_cols_f32(
-                &fo,
+                qkv_n,
+            );
+            let bo_n = bf16_cols_to_bfp16(
+                &bo,
                 MODEL_DIM,
                 MODEL_DIM,
                 SPLIT_MODEL_N.npu_offset,
                 SPLIT_MODEL_N.npu_len,
-            );
-            insert_bfp16_f32(
+            )?;
+            insert_bfp16(
                 &mut npu,
                 format!("{p}.attn.out.weight"),
                 MODEL_DIM,
                 SPLIT_MODEL_N.npu_len,
-                &fo_n,
-            )?;
+                bo_n,
+            );
         } else {
             let mut qkv = Vec::with_capacity(MODEL_QKV_DIM * MODEL_DIM * 2);
             qkv.extend_from_slice(&bq);
             qkv.extend_from_slice(&bk);
             qkv.extend_from_slice(&bv);
-            insert_bf16_raw(
+            insert_bf16_owned(
                 &mut gpu,
                 format!("{p}.attn.qkv.weight"),
                 vec![MODEL_QKV_DIM, MODEL_DIM],
                 qkv,
             );
-            insert_bf16_raw(
+            insert_bf16(
                 &mut gpu,
                 format!("{p}.attn.out.weight"),
                 vec![MODEL_DIM, MODEL_DIM],
                 bo,
             );
         }
-        let (_, bw1) = decode_bf16_bytes(&raw.find(&pfx, &format!("{p}.feed_forward.w1.weight"))?)?;
-        let (_, bw3) = decode_bf16_bytes(&raw.find(&pfx, &format!("{p}.feed_forward.w3.weight"))?)?;
-        let (_, bw2) = decode_bf16_bytes(&raw.find(&pfx, &format!("{p}.feed_forward.w2.weight"))?)?;
+        let (_, bw1) = view_to_bf16(&raw.find(&pfx, &format!("{p}.feed_forward.w1.weight"))?)?;
+        let (_, bw3) = view_to_bf16(&raw.find(&pfx, &format!("{p}.feed_forward.w3.weight"))?)?;
+        let (_, bw2) = view_to_bf16(&raw.find(&pfx, &format!("{p}.feed_forward.w2.weight"))?)?;
         if split_ffn {
             let row_b = MODEL_DIM * 2;
             let mut w13_g = Vec::with_capacity(SPLIT_FFN_N.gpu_len * 2 * row_b);
-            w13_g.extend_from_slice(&slice_rows_bytes(
+            w13_g.extend_from_slice(slice_rows_bytes(
                 &bw1,
                 row_b,
                 SPLIT_FFN_N.gpu_offset,
                 SPLIT_FFN_N.gpu_len,
-            ));
-            w13_g.extend_from_slice(&slice_rows_bytes(
+            )?);
+            w13_g.extend_from_slice(slice_rows_bytes(
                 &bw3,
                 row_b,
                 SPLIT_FFN_N.gpu_offset,
                 SPLIT_FFN_N.gpu_len,
-            ));
-            insert_bf16_raw(
+            )?);
+            insert_bf16_owned(
                 &mut gpu,
                 format!("{p}.ffn.w13.weight"),
                 vec![SPLIT_FFN_N.gpu_len * 2, MODEL_DIM],
                 w13_g,
             );
-            let bw2_g = slice_cols_bytes(
+            let bw2_g = slice_cols_bf16(
                 &bw2,
                 MODEL_DIM,
                 MODEL_FFN_DIM,
                 SPLIT_FFN_N.gpu_offset,
                 SPLIT_FFN_N.gpu_len,
-                2,
-            );
-            insert_bf16_raw(
+            )?;
+            insert_bf16_owned(
                 &mut gpu,
                 format!("{p}.ffn.w2.weight"),
                 vec![MODEL_DIM, SPLIT_FFN_N.gpu_len],
                 bw2_g,
             );
-            let (_, fw1) = decode_f32(&raw.find(&pfx, &format!("{p}.feed_forward.w1.weight"))?)?;
-            let (_, fw3) = decode_f32(&raw.find(&pfx, &format!("{p}.feed_forward.w3.weight"))?)?;
-            let (_, fw2) = decode_f32(&raw.find(&pfx, &format!("{p}.feed_forward.w2.weight"))?)?;
-            insert_bfp16_f32(
-                &mut npu,
-                format!("{p}.ffn.w1.weight"),
-                SPLIT_FFN_N.npu_len,
-                MODEL_DIM,
-                &fw1[SPLIT_FFN_N.npu_offset * MODEL_DIM..],
-            )?;
-            insert_bfp16_f32(
-                &mut npu,
-                format!("{p}.ffn.w3.weight"),
-                SPLIT_FFN_N.npu_len,
-                MODEL_DIM,
-                &fw3[SPLIT_FFN_N.npu_offset * MODEL_DIM..],
-            )?;
-            let fw2_n = slice_cols_f32(
-                &fw2,
+            let w1_n =
+                bf16_rows_to_bfp16(&bw1, MODEL_DIM, SPLIT_FFN_N.npu_offset, SPLIT_FFN_N.npu_len)?;
+            let w3_n =
+                bf16_rows_to_bfp16(&bw3, MODEL_DIM, SPLIT_FFN_N.npu_offset, SPLIT_FFN_N.npu_len)?;
+            let w2_n = bf16_cols_to_bfp16(
+                &bw2,
                 MODEL_DIM,
                 MODEL_FFN_DIM,
                 SPLIT_FFN_N.npu_offset,
                 SPLIT_FFN_N.npu_len,
+            )?;
+            insert_bfp16(
+                &mut npu,
+                format!("{p}.ffn.w1.weight"),
+                SPLIT_FFN_N.npu_len,
+                MODEL_DIM,
+                w1_n,
             );
-            insert_bfp16_f32(
+            insert_bfp16(
+                &mut npu,
+                format!("{p}.ffn.w3.weight"),
+                SPLIT_FFN_N.npu_len,
+                MODEL_DIM,
+                w3_n,
+            );
+            insert_bfp16(
                 &mut npu,
                 format!("{p}.ffn.w2.weight"),
                 MODEL_DIM,
                 SPLIT_FFN_N.npu_len,
-                &fw2_n,
-            )?;
+                w2_n,
+            );
         } else {
             let mut w13 = Vec::with_capacity(MODEL_FFN_DIM * 2 * MODEL_DIM * 2);
             w13.extend_from_slice(&bw1);
             w13.extend_from_slice(&bw3);
-            insert_bf16_raw(
+            insert_bf16_owned(
                 &mut gpu,
                 format!("{p}.ffn.w13.weight"),
                 vec![MODEL_FFN_DIM * 2, MODEL_DIM],
                 w13,
             );
-            insert_bf16_raw(
+            insert_bf16(
                 &mut gpu,
                 format!("{p}.ffn.w2.weight"),
                 vec![MODEL_DIM, MODEL_FFN_DIM],
@@ -662,68 +736,63 @@ fn convert_backbone(
             return false;
         }
     }
-    let Some((_, fl_ada_w)) = raw
-        .find(&pfx, "all_final_layer.2-1.adaLN_modulation.1.weight")
-        .and_then(|v| decode_bf16_bytes(&v))
-    else {
+    let (Some((_, fl_ada_w)), Some((_, fl_ada_b)), Some((_, fl_w_raw)), Some((_, fl_b_raw))) = (
+        raw.find(&pfx, "all_final_layer.2-1.adaLN_modulation.1.weight")
+            .and_then(|v| view_to_bf16(&v)),
+        raw.find(&pfx, "all_final_layer.2-1.adaLN_modulation.1.bias")
+            .and_then(|v| view_to_bf16(&v)),
+        raw.find(&pfx, "all_final_layer.2-1.linear.weight")
+            .and_then(|v| view_to_bf16(&v)),
+        raw.find(&pfx, "all_final_layer.2-1.linear.bias")
+            .and_then(|v| view_to_bf16(&v)),
+    ) else {
         return false;
     };
-    let Some((_, fl_ada_b)) = raw
-        .find(&pfx, "all_final_layer.2-1.adaLN_modulation.1.bias")
-        .and_then(|v| decode_bf16_bytes(&v))
-    else {
+    if fl_w_raw.len() < PATCH_DIM * MODEL_DIM * 2 || fl_b_raw.len() < PATCH_DIM * 2 {
         return false;
-    };
-    let Some((_, fl_w_raw)) = raw
-        .find(&pfx, "all_final_layer.2-1.linear.weight")
-        .and_then(|v| decode_f32(&v))
-    else {
-        return false;
-    };
-    let Some((_, fl_b_raw)) = raw
-        .find(&pfx, "all_final_layer.2-1.linear.bias")
-        .and_then(|v| decode_f32(&v))
-    else {
-        return false;
-    };
-    let mut fl_w_perm = vec![0.0f32; PATCH_DIM * MODEL_DIM];
-    let mut fl_b_perm = vec![0.0f32; PATCH_DIM];
+    }
+    let mut fl_w_perm = vec![0u8; PATCH_DIM * MODEL_DIM * 2];
+    let mut fl_b_perm = vec![0u8; PATCH_DIM * 2];
+    let fl_row_b = MODEL_DIM * 2;
     for p0 in 0..2 {
         for p1 in 0..2 {
             for c in 0..16 {
                 let src_row = (p0 * 2 + p1) * 16 + c;
                 let dst_row = (c * 2 + p0) * 2 + p1;
-                fl_b_perm[dst_row] = fl_b_raw[src_row];
-                fl_w_perm[dst_row * MODEL_DIM..(dst_row + 1) * MODEL_DIM]
-                    .copy_from_slice(&fl_w_raw[src_row * MODEL_DIM..(src_row + 1) * MODEL_DIM]);
+                fl_b_perm[dst_row * 2] = fl_b_raw[src_row * 2];
+                fl_b_perm[dst_row * 2 + 1] = fl_b_raw[src_row * 2 + 1];
+                fl_w_perm[dst_row * fl_row_b..(dst_row + 1) * fl_row_b]
+                    .copy_from_slice(&fl_w_raw[src_row * fl_row_b..(src_row + 1) * fl_row_b]);
             }
         }
     }
-    insert_bf16_raw(
+    insert_bf16(
         &mut gpu,
         "final_layer.adaln.weight",
         vec![MODEL_DIM, TIME_EMB_DIM],
         fl_ada_w,
     );
-    insert_bf16_raw(
+    insert_bf16(
         &mut gpu,
         "final_layer.adaln.bias",
         vec![MODEL_DIM],
         fl_ada_b,
     );
-    insert_bf16_f32(
+    insert_bf16_owned(
         &mut gpu,
         "final_layer.linear.weight",
         vec![PATCH_DIM, MODEL_DIM],
-        &fl_w_perm,
+        fl_w_perm,
     );
-    insert_bf16_f32(
+    insert_bf16_owned(
         &mut gpu,
         "final_layer.linear.bias",
         vec![PATCH_DIM],
-        &fl_b_perm,
+        fl_b_perm,
     );
-    save_packed(&gpu, gpu_path) && save_packed(&npu, npu_path)
+    let ok = save_packed(&gpu, gpu_path);
+    drop(gpu);
+    ok && save_packed(&npu, npu_path)
 }
 fn convert_decoder(input_path: &Path, output_path: &Path) -> bool {
     let Ok(raw_bytes) = read(input_path) else {
@@ -732,30 +801,36 @@ fn convert_decoder(input_path: &Path, output_path: &Path) -> bool {
     let Some(raw) = RawFile::from_bytes(&raw_bytes) else {
         return false;
     };
+    convert_decoder_inner(&raw, output_path)
+}
+fn convert_decoder_inner<'a>(raw: &RawFile<'a>, output_path: &Path) -> bool {
     let pfx = ["first_stage_model.", ""];
     let is_diffusers = pfx
         .iter()
         .any(|p| raw.has(&format!("{p}decoder.up_blocks.0.resnets.0.conv1.weight")));
-    let mut out = PackedMap::new();
-    let get_wb = |diff_key: &str, ldm_key: &str| -> Option<(Vec<usize>, Vec<u8>, Vec<u8>)> {
-        let base = if is_diffusers { diff_key } else { ldm_key };
-        let (ws, bw) = decode_bf16_bytes(&raw.find(&pfx, &format!("{base}.weight"))?)?;
-        let (_, bb) = decode_bf16_bytes(&raw.find(&pfx, &format!("{base}.bias"))?)?;
-        Some((ws, bw, bb))
-    };
-    let add_conv = |out: &mut PackedMap, name: &str, diff_key: &str, ldm_key: &str| -> Option<()> {
-        let (ws, bw, bb) = get_wb(diff_key, ldm_key)?;
-        let f_out = ws[0];
-        insert_bf16_raw(out, format!("{name}.weight"), ws, bw);
-        insert_bf16_raw(out, format!("{name}.bias"), vec![f_out], bb);
-        Some(())
-    };
-    let add_gn = |out: &mut PackedMap, name: &str, diff_key: &str, ldm_key: &str| -> Option<()> {
-        let (ws, bw, bb) = get_wb(diff_key, ldm_key)?;
-        insert_bf16_raw(out, format!("{name}.gamma"), ws.clone(), bw);
-        insert_bf16_raw(out, format!("{name}.beta"), ws, bb);
-        Some(())
-    };
+    let mut out: PackedMap<'a> = PackedMap::new();
+    let get_wb =
+        |diff_key: &str, ldm_key: &str| -> Option<(Vec<usize>, Cow<'a, [u8]>, Cow<'a, [u8]>)> {
+            let base = if is_diffusers { diff_key } else { ldm_key };
+            let (ws, bw) = view_to_bf16(&raw.find(&pfx, &format!("{base}.weight"))?)?;
+            let (_, bb) = view_to_bf16(&raw.find(&pfx, &format!("{base}.bias"))?)?;
+            Some((ws, bw, bb))
+        };
+    let add_conv =
+        |out: &mut PackedMap<'a>, name: &str, diff_key: &str, ldm_key: &str| -> Option<()> {
+            let (ws, bw, bb) = get_wb(diff_key, ldm_key)?;
+            let f_out = *ws.first()?;
+            insert_bf16(out, format!("{name}.weight"), ws, bw);
+            insert_bf16(out, format!("{name}.bias"), vec![f_out], bb);
+            Some(())
+        };
+    let add_gn =
+        |out: &mut PackedMap<'a>, name: &str, diff_key: &str, ldm_key: &str| -> Option<()> {
+            let (ws, bw, bb) = get_wb(diff_key, ldm_key)?;
+            insert_bf16(out, format!("{name}.gamma"), ws.clone(), bw);
+            insert_bf16(out, format!("{name}.beta"), ws, bb);
+            Some(())
+        };
     let pack = (|| -> Option<()> {
         add_conv(&mut out, "conv_in", "decoder.conv_in", "decoder.conv_in")?;
         for (idx, bname) in [(0, "mid.block_1"), (1, "mid.block_2")] {
@@ -815,8 +890,8 @@ fn convert_decoder(input_path: &Path, output_path: &Path) -> bool {
         qkv_b.extend_from_slice(&bbq);
         qkv_b.extend_from_slice(&bbk);
         qkv_b.extend_from_slice(&bbv);
-        insert_bf16_raw(&mut out, "mid.attn.qkv.weight", vec![1536, 512], qkv_w);
-        insert_bf16_raw(&mut out, "mid.attn.qkv.bias", vec![1536], qkv_b);
+        insert_bf16_owned(&mut out, "mid.attn.qkv.weight", vec![1536, 512], qkv_w);
+        insert_bf16_owned(&mut out, "mid.attn.qkv.bias", vec![1536], qkv_b);
         add_conv(
             &mut out,
             "mid.attn.proj_out",
@@ -879,6 +954,9 @@ fn convert_decoder(input_path: &Path, output_path: &Path) -> bool {
         )?;
         let (_, w_out) = decode_f32(&raw.find(&pfx, "decoder.conv_out.weight")?)?;
         let (_, mut b_out) = decode_f32(&raw.find(&pfx, "decoder.conv_out.bias")?)?;
+        if w_out.len() < 3 * 128 * 3 * 3 || b_out.len() < 3 {
+            return None;
+        }
         let mut w_bgr = vec![0.0f32; 3 * 128 * 3 * 3];
         for f in 0..3 {
             let dst_f = 2 - f;
@@ -890,8 +968,18 @@ fn convert_decoder(input_path: &Path, output_path: &Path) -> bool {
         for v in &mut b_out {
             *v = *v * 127.5 + 127.5;
         }
-        insert_bf16_f32(&mut out, "conv_out.weight", vec![3, 128, 3, 3], &w_bgr);
-        insert_bf16_f32(&mut out, "conv_out.bias", vec![3], &b_out);
+        insert_bf16_owned(
+            &mut out,
+            "conv_out.weight",
+            vec![3, 128, 3, 3],
+            f32_to_bf16_bytes(&w_bgr),
+        );
+        insert_bf16_owned(
+            &mut out,
+            "conv_out.bias",
+            vec![3],
+            f32_to_bf16_bytes(&b_out),
+        );
         Some(())
     })();
     pack.is_some() && save_packed(&out, output_path)
