@@ -1,13 +1,6 @@
 *
 !*/
-!.cargo/config.toml
-!.github/workflows/shaderfmt.yml
-!assets/*.png
-!shaders/*.comp
-!src/*.rs
-!.gitattributes
+!/gpu/embed_lookup_v151936_m256_d2560.s
+!/gpu/rmsnorm_m256_d2560.s
+!/gpu/rmsnorm_m256_d3840.s
 !.gitignore
-!build.rs
-!Cargo.toml
-!LICENSE
-!README.md
