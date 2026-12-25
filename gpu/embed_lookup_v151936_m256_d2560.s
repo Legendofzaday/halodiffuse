@@ -15,24 +15,21 @@ embed_lookup_v151936_m256_d2560:
 	s_add_u32 s2, s2, s7
 	s_addc_u32 s3, s3, 0
 	s_clause 0x4
-	global_load_b128 v[0:3], v20, s[2:3] slc
-	global_load_b128 v[4:7], v20, s[2:3] offset:512 slc
-	global_load_b128 v[8:11], v20, s[2:3] offset:1024 slc
-	global_load_b128 v[12:15], v20, s[2:3] offset:1536 slc
-	global_load_b128 v[16:19], v20, s[2:3] offset:2048 slc
+	global_load_b128 v[0:3], v20, s[2:3]
+	global_load_b128 v[4:7], v20, s[2:3] offset:512
+	global_load_b128 v[8:11], v20, s[2:3] offset:1024
+	global_load_b128 v[12:15], v20, s[2:3] offset:1536
+	global_load_b128 v[16:19], v20, s[2:3] offset:2048
 	s_mulk_i32 s6, 0x1400
 	s_add_u32 s6, s6, s9
 	s_add_u32 s4, s4, s6
 	s_addc_u32 s5, s5, 0
-	s_waitcnt vmcnt(4)
-	global_store_b128 v20, v[0:3], s[4:5]
-	s_waitcnt vmcnt(3)
-	global_store_b128 v20, v[4:7], s[4:5] offset:512
-	s_waitcnt vmcnt(2)
-	global_store_b128 v20, v[8:11], s[4:5] offset:1024
-	s_waitcnt vmcnt(1)
-	global_store_b128 v20, v[12:15], s[4:5] offset:1536
 	s_waitcnt vmcnt(0)
+	s_clause 0x4
+	global_store_b128 v20, v[0:3], s[4:5]
+	global_store_b128 v20, v[4:7], s[4:5] offset:512
+	global_store_b128 v20, v[8:11], s[4:5] offset:1024
+	global_store_b128 v20, v[12:15], s[4:5] offset:1536
 	global_store_b128 v20, v[16:19], s[4:5] offset:2048
 	s_endpgm
 	.p2alignl 7, 0xbf9f0000
