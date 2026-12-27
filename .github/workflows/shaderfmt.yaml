@@ -1,8 +1,5 @@
 on:
   workflow_dispatch:
-  push:
-    branches: [main, heterogenous]
-    paths: ["gpu/*.comp"]
 
 permissions:
   contents: write
