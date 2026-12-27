@@ -12,7 +12,6 @@ layout(std430, set = 0, binding = 1) readonly restrict buffer GammaU4 {
 layout(std430, set = 0, binding = 2) writeonly restrict buffer NormU4 {
   uvec4 norm_u4[];
 };
-shared float wave_sq_sums[4];
 void main() {
   const uint tid = gl_LocalInvocationID.x;
   const uint row_offset = gl_WorkGroupID.x * 320u;
@@ -35,21 +34,8 @@ void main() {
     acc.z = fma(c.y, c.y, fma(c.x, c.x, acc.z));
     acc.w = fma(d.y, d.y, fma(d.x, d.x, acc.w));
   }
-  const float thread_sum_sq = (acc.x + acc.y) + (acc.z + acc.w);
-  float block_total = subgroupAdd(thread_sum_sq);
-  if (gl_NumSubgroups > 1u) {
-    if (subgroupElect()) {
-      wave_sq_sums[gl_SubgroupID] = block_total;
-    }
-    barrier();
-    if (gl_NumSubgroups == 2u) {
-      block_total = wave_sq_sums[0] + wave_sq_sums[1];
-    } else {
-      block_total = (wave_sq_sums[0] + wave_sq_sums[1]) +
-                    (wave_sq_sums[2] + wave_sq_sums[3]);
-    }
-  }
-  const float rstd = inversesqrt(fma(block_total, 0.000390625, 1e-6));
+  const float block_total = subgroupAdd((acc.x + acc.y) + (acc.z + acc.w));
+  const float rstd = inversesqrt(fma(block_total, 0.000390625f, 1e-6f));
   [[unroll]] for (uint i = 0u; i < 5u; ++i) {
     d_raw[i] = uvec4(packHalf2x16((unpackHalf2x16(d_raw[i].x) * rstd) *
                                   unpackHalf2x16(g_raw[i].x)),
