@@ -2,9 +2,9 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ["shaders/*.comp"]
+    paths: ["gpu/*.comp"]
   pull_request:
-    paths: ["shaders/*.comp"]
+    paths: ["gpu/*.comp"]
 
 permissions:
   contents: write
