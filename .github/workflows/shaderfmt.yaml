@@ -1,9 +1,7 @@
 on:
   workflow_dispatch:
   push:
-    branches: [main]
-    paths: ["gpu/*.comp"]
-  pull_request:
+    branches: [main, heterogenous]
     paths: ["gpu/*.comp"]
 
 permissions:
@@ -20,11 +18,11 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y clang-format
 
       - run: |
-          find shaders -type f -print0 | while IFS= read -r -d '' file; do
+          find gpu -type f -print0 | while IFS= read -r -d '' file; do
             clang-format -i "$file"
             perl -0777 -i -pe 's/\n{2,}/\n/g' "$file"
           done
 
       - uses: stefanzweifel/git-auto-commit-action@v5
         with:
-          commit_message: "style: format shaders"
+          commit_message: "style"
