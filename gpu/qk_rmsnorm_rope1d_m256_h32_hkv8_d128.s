@@ -8,7 +8,7 @@ qk_rmsnorm_rope1d_m256_h32_hkv8_d128:
 	s_add_u32 s7, s7, s9
 	s_add_u32 s0, s0, s7
 	s_addc_u32 s1, s1, 0
-	s_cmp_eq_u32 s6, 4
+	s_cmp_ge_u32 s6, 4
 	s_cselect_b64 s[2:3], s[4:5], s[2:3]
 	v_dual_mov_b32 v11, 0 :: v_dual_and_b32 v14, 15, v0
 	v_dual_mov_b32 v10, 0 :: v_dual_lshlrev_b32 v9, 4, v0
@@ -24,8 +24,10 @@ qk_rmsnorm_rope1d_m256_h32_hkv8_d128:
 	s_mul_f32 s8, s8, 0x3e22f983
 	s_brev_b32 s9, 60
 	v_mul_f32_e32 v14, 0xbf9f73da, v14
+	s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(TRANS32_DEP_1)
 	v_exp_f32_e32 v14, v14
 	v_mul_f32_e32 v14, s8, v14
+	s_delay_alu instid0(VALU_DEP_1)
 	v_mul_f32_e32 v17, 0x3f4e4bac, v14
 	v_mul_f32_e32 v19, 0x3f263ddf, v14
 	v_mul_f32_e32 v21, 0x3f05f6ed, v14
@@ -44,10 +46,13 @@ qk_rmsnorm_rope1d_m256_h32_hkv8_d128:
 	v_dot2acc_f32_f16 v10, v2, v2
 	v_dot2acc_f32_f16 v11, v3, v3
 	v_add_f32_e32 v10, v10, v11
+	s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1)
 	v_add_f32_dpp v10, v10, v10 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
 	v_add_f32_dpp v10, v10, v10 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:1
+	s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1)
 	v_add_f32_dpp v10, v10, v10 row_half_mirror row_mask:0xf bank_mask:0xf bound_ctrl:1
 	v_add_f32_dpp v10, v10, v10 row_mirror row_mask:0xf bank_mask:0xf bound_ctrl:1
+	s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1)
 	v_fmaak_f32 v10, s9, v10, 0x358637bd
 	v_rsq_f32_e32 v10, v10
 	s_waitcnt vmcnt(1)

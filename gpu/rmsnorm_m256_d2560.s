@@ -57,10 +57,13 @@ rmsnorm_m256_d2560:
 	s_addc_u32 s5, s5, 0
 	s_lshl_b32 s6, s7, 2
 	v_dual_add_f32 v41, v41, v43 :: v_dual_add_f32 v44, v44, v45
+	s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1)
 	v_add_f32_e32 v41, v41, v44
 	v_add_f32_dpp v41, v41, v41 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
+	s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1)
 	v_add_f32_dpp v41, v41, v41 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf bound_ctrl:1
 	v_add_f32_dpp v41, v41, v41 row_half_mirror row_mask:0xf bank_mask:0xf bound_ctrl:1
+	s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1)
 	v_add_f32_dpp v41, v41, v41 row_mirror row_mask:0xf bank_mask:0xf bound_ctrl:1
 	v_readlane_b32 s9, v41, 16
 	s_mov_b32 exec_lo, 1
@@ -76,8 +79,10 @@ rmsnorm_m256_d2560:
 	ds_load_b64 v[41:42], v41
 	s_waitcnt lgkmcnt(0)
 	v_add_f32_e32 v41, v41, v42
+	s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1)
 	v_fmac_f32_e32 v43, 0x39cccccd, v41
 	v_rsq_f32_e32 v41, v43
+	s_delay_alu instid0(TRANS32_DEP_1)
 	v_readfirstlane_b32 s7, v41
 	v_fma_mix_f32 v41, v0, s7, neg(0) op_sel_hi:[1,0,0]
 	v_fma_mix_f32 v42, v1, s7, neg(0) op_sel_hi:[1,0,0]
