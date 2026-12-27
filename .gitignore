@@ -8,4 +8,5 @@
 !/gpu/hgemm_m256_n9728_k2560_swiglu.comp
 !/gpu/qk_rmsnorm_rope1d_m256_h32_hkv8_d128.comp
 !/gpu/rmsnorm_m256_d2560.comp
-!.gitignore
+!/.gitattributes
+!/.gitignore
