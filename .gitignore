@@ -1,5 +1,6 @@
 *
 !*/
 !/gpu/embed_lookup_v151936_m256_d2560.s
+!/gpu/qk_rmsnorm_rope1d_m256_h32_hkv8_d128.s
 !/gpu/rmsnorm_m256_d2560.s
 !.gitignore
