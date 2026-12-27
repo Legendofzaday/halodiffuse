@@ -1,27 +1,33 @@
 #version 460
 #extension GL_EXT_control_flow_attributes : require
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
 layout(std430, set = 0, binding = 0) readonly restrict buffer TokenIds {
   uint buffer_token_ids[];
 };
 layout(std430, set = 0, binding = 1) readonly restrict buffer EmbedWeights {
   uvec4 buffer_embed_weights[];
 };
-layout(std430, set = 0, binding = 2) writeonly buffer Out {
+layout(std430, set = 0, binding = 2) writeonly restrict buffer Out {
   uvec4 buffer_out[];
 };
+
 void main() {
-  const uint tid = gl_LocalInvocationID.x;
-  const uint token_idx = gl_WorkGroupID.x;
+  const uint lane = gl_LocalInvocationID.x;
+  const uint token_idx = gl_WorkGroupID.y;
+  const uint half_offset = gl_WorkGroupID.x * 160u;
+
   const uint token_id = buffer_token_ids[token_idx];
   const uint safe_token_id = min(token_id, 151935u);
-  const uint weight_base = safe_token_id * 320u;
-  const uint out_base = token_idx * 320u;
+  const uint weight_base = safe_token_id * 320u + half_offset;
+  const uint out_base = token_idx * 320u + half_offset;
+
   uvec4 vals[5];
   [[unroll]] for (uint i = 0u; i < 5u; ++i) {
-    vals[i] = buffer_embed_weights[weight_base + (i << 6u) + tid];
+    vals[i] = buffer_embed_weights[weight_base + (i << 5u) + lane];
   }
   [[unroll]] for (uint i = 0u; i < 5u; ++i) {
-    buffer_out[out_base + (i << 6u) + tid] = vals[i];
+    buffer_out[out_base + (i << 5u) + lane] = vals[i];
   }
 }
