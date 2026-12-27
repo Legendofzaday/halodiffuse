@@ -2,9 +2,7 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
-
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
-
 layout(std430, set = 0, binding = 0) restrict buffer QKV {
   uvec4 buffer_qkv[];
 };
@@ -14,69 +12,75 @@ layout(std430, set = 0, binding = 1) readonly restrict buffer GammaQ {
 layout(std430, set = 0, binding = 2) readonly restrict buffer GammaK {
   uvec4 gamma_k[];
 };
-
 void main() {
   const uint tid = gl_LocalInvocationID.x;
   const uint head_idx = (gl_WorkGroupID.x << 2u) + (tid >> 3u);
   const uint pos = gl_WorkGroupID.y;
   const uint lane_pair = tid & 7u;
   const uint head_base = pos * 768u + (head_idx << 4u);
-
-  
   const uvec4 v_lo_raw = buffer_qkv[head_base + lane_pair];
   const uvec4 v_hi_raw = buffer_qkv[head_base + 8u + lane_pair];
   const bool is_k = gl_WorkGroupID.x >= 8u;
   const uvec4 g_lo_raw = is_k ? gamma_k[lane_pair] : gamma_q[lane_pair];
-  const uvec4 g_hi_raw = is_k ? gamma_k[8u + lane_pair] : gamma_q[8u + lane_pair];
-
+  const uvec4 g_hi_raw =
+      is_k ? gamma_k[8u + lane_pair] : gamma_q[8u + lane_pair];
   const float theta_base =
       float(pos) * exp2(float(lane_pair) * (-19.9315685693f / 8.0f));
-  const vec4 t0 = theta_base * vec4(1.0f, 0.80584219f, 0.64938163f, 0.52329911f);
+  const vec4 t0 =
+      theta_base * vec4(1.0f, 0.80584219f, 0.64938163f, 0.52329911f);
   const vec4 t1 = t0 * 0.42169650f;
   const vec4 c0 = cos(t0);
   const vec4 s0 = sin(t0);
   const vec4 c1 = cos(t1);
   const vec4 s1 = sin(t1);
-
-
   vec4 acc;
   {
-    const vec2 lo0 = unpackHalf2x16(v_lo_raw.x), hi0 = unpackHalf2x16(v_hi_raw.x);
-    const vec2 lo1 = unpackHalf2x16(v_lo_raw.y), hi1 = unpackHalf2x16(v_hi_raw.y);
-    const vec2 lo2 = unpackHalf2x16(v_lo_raw.z), hi2 = unpackHalf2x16(v_hi_raw.z);
-    const vec2 lo3 = unpackHalf2x16(v_lo_raw.w), hi3 = unpackHalf2x16(v_hi_raw.w);
-    acc.x = fma(hi0.y, hi0.y, fma(hi0.x, hi0.x, fma(lo0.y, lo0.y, lo0.x * lo0.x)));
-    acc.y = fma(hi1.y, hi1.y, fma(hi1.x, hi1.x, fma(lo1.y, lo1.y, lo1.x * lo1.x)));
-    acc.z = fma(hi2.y, hi2.y, fma(hi2.x, hi2.x, fma(lo2.y, lo2.y, lo2.x * lo2.x)));
-    acc.w = fma(hi3.y, hi3.y, fma(hi3.x, hi3.x, fma(lo3.y, lo3.y, lo3.x * lo3.x)));
+    const vec2 lo0 = unpackHalf2x16(v_lo_raw.x),
+               hi0 = unpackHalf2x16(v_hi_raw.x);
+    const vec2 lo1 = unpackHalf2x16(v_lo_raw.y),
+               hi1 = unpackHalf2x16(v_hi_raw.y);
+    const vec2 lo2 = unpackHalf2x16(v_lo_raw.z),
+               hi2 = unpackHalf2x16(v_hi_raw.z);
+    const vec2 lo3 = unpackHalf2x16(v_lo_raw.w),
+               hi3 = unpackHalf2x16(v_hi_raw.w);
+    acc.x =
+        fma(hi0.y, hi0.y, fma(hi0.x, hi0.x, fma(lo0.y, lo0.y, lo0.x * lo0.x)));
+    acc.y =
+        fma(hi1.y, hi1.y, fma(hi1.x, hi1.x, fma(lo1.y, lo1.y, lo1.x * lo1.x)));
+    acc.z =
+        fma(hi2.y, hi2.y, fma(hi2.x, hi2.x, fma(lo2.y, lo2.y, lo2.x * lo2.x)));
+    acc.w =
+        fma(hi3.y, hi3.y, fma(hi3.x, hi3.x, fma(lo3.y, lo3.y, lo3.x * lo3.x)));
   }
   float sum_sq = (acc.x + acc.y) + (acc.z + acc.w);
   sum_sq += subgroupShuffleXor(sum_sq, 4u);
   sum_sq += subgroupShuffleXor(sum_sq, 2u);
   sum_sq += subgroupShuffleXor(sum_sq, 1u);
   const float rstd = inversesqrt(fma(sum_sq, 0.0078125f, 1e-6f));
-
- 
-  const vec2 q_lo0 = (unpackHalf2x16(v_lo_raw.x) * unpackHalf2x16(g_lo_raw.x)) * rstd;
-  const vec2 q_hi0 = (unpackHalf2x16(v_hi_raw.x) * unpackHalf2x16(g_hi_raw.x)) * rstd;
-  const vec2 q_lo1 = (unpackHalf2x16(v_lo_raw.y) * unpackHalf2x16(g_lo_raw.y)) * rstd;
-  const vec2 q_hi1 = (unpackHalf2x16(v_hi_raw.y) * unpackHalf2x16(g_hi_raw.y)) * rstd;
-  const vec2 q_lo2 = (unpackHalf2x16(v_lo_raw.z) * unpackHalf2x16(g_lo_raw.z)) * rstd;
-  const vec2 q_hi2 = (unpackHalf2x16(v_hi_raw.z) * unpackHalf2x16(g_hi_raw.z)) * rstd;
-  const vec2 q_lo3 = (unpackHalf2x16(v_lo_raw.w) * unpackHalf2x16(g_lo_raw.w)) * rstd;
-  const vec2 q_hi3 = (unpackHalf2x16(v_hi_raw.w) * unpackHalf2x16(g_hi_raw.w)) * rstd;
-
-  const uvec4 out_lo = uvec4(
-      packHalf2x16(fma(q_lo0, c0.xy, -q_hi0 * s0.xy)),
-      packHalf2x16(fma(q_lo1, c0.zw, -q_hi1 * s0.zw)),
-      packHalf2x16(fma(q_lo2, c1.xy, -q_hi2 * s1.xy)),
-      packHalf2x16(fma(q_lo3, c1.zw, -q_hi3 * s1.zw)));
-  const uvec4 out_hi = uvec4(
-      packHalf2x16(fma(q_hi0, c0.xy,  q_lo0 * s0.xy)),
-      packHalf2x16(fma(q_hi1, c0.zw,  q_lo1 * s0.zw)),
-      packHalf2x16(fma(q_hi2, c1.xy,  q_lo2 * s1.xy)),
-      packHalf2x16(fma(q_hi3, c1.zw,  q_lo3 * s1.zw)));
-
+  const vec2 q_lo0 =
+      (unpackHalf2x16(v_lo_raw.x) * unpackHalf2x16(g_lo_raw.x)) * rstd;
+  const vec2 q_hi0 =
+      (unpackHalf2x16(v_hi_raw.x) * unpackHalf2x16(g_hi_raw.x)) * rstd;
+  const vec2 q_lo1 =
+      (unpackHalf2x16(v_lo_raw.y) * unpackHalf2x16(g_lo_raw.y)) * rstd;
+  const vec2 q_hi1 =
+      (unpackHalf2x16(v_hi_raw.y) * unpackHalf2x16(g_hi_raw.y)) * rstd;
+  const vec2 q_lo2 =
+      (unpackHalf2x16(v_lo_raw.z) * unpackHalf2x16(g_lo_raw.z)) * rstd;
+  const vec2 q_hi2 =
+      (unpackHalf2x16(v_hi_raw.z) * unpackHalf2x16(g_hi_raw.z)) * rstd;
+  const vec2 q_lo3 =
+      (unpackHalf2x16(v_lo_raw.w) * unpackHalf2x16(g_lo_raw.w)) * rstd;
+  const vec2 q_hi3 =
+      (unpackHalf2x16(v_hi_raw.w) * unpackHalf2x16(g_hi_raw.w)) * rstd;
+  const uvec4 out_lo = uvec4(packHalf2x16(fma(q_lo0, c0.xy, -q_hi0 * s0.xy)),
+                             packHalf2x16(fma(q_lo1, c0.zw, -q_hi1 * s0.zw)),
+                             packHalf2x16(fma(q_lo2, c1.xy, -q_hi2 * s1.xy)),
+                             packHalf2x16(fma(q_lo3, c1.zw, -q_hi3 * s1.zw)));
+  const uvec4 out_hi = uvec4(packHalf2x16(fma(q_hi0, c0.xy, q_lo0 * s0.xy)),
+                             packHalf2x16(fma(q_hi1, c0.zw, q_lo1 * s0.zw)),
+                             packHalf2x16(fma(q_hi2, c1.xy, q_lo2 * s1.xy)),
+                             packHalf2x16(fma(q_hi3, c1.zw, q_lo3 * s1.zw)));
   buffer_qkv[head_base + lane_pair] = out_lo;
   buffer_qkv[head_base + 8u + lane_pair] = out_hi;
 }
