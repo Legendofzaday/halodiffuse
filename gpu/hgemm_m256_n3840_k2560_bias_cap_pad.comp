@@ -9,16 +9,16 @@
 #define MatB coopmat<float16_t, gl_ScopeSubgroup, 16u, 16u, gl_MatrixUseA>
 #define MatAcc                                                                 \
   coopmat<float, gl_ScopeSubgroup, 16u, 16u, gl_MatrixUseAccumulator>
-#define UNPACK_MAT_U4(dst, u0, u1)                                             \
+#define UNPACK_MAT_U2(dst, u0, u1, u2, u3)                                     \
   do {                                                                         \
     const f16vec2 _p0 = unpackFloat2x16((u0).x);                               \
     const f16vec2 _p1 = unpackFloat2x16((u0).y);                               \
-    const f16vec2 _p2 = unpackFloat2x16((u0).z);                               \
-    const f16vec2 _p3 = unpackFloat2x16((u0).w);                               \
-    const f16vec2 _p4 = unpackFloat2x16((u1).x);                               \
-    const f16vec2 _p5 = unpackFloat2x16((u1).y);                               \
-    const f16vec2 _p6 = unpackFloat2x16((u1).z);                               \
-    const f16vec2 _p7 = unpackFloat2x16((u1).w);                               \
+    const f16vec2 _p2 = unpackFloat2x16((u1).x);                               \
+    const f16vec2 _p3 = unpackFloat2x16((u1).y);                               \
+    const f16vec2 _p4 = unpackFloat2x16((u2).x);                               \
+    const f16vec2 _p5 = unpackFloat2x16((u2).y);                               \
+    const f16vec2 _p6 = unpackFloat2x16((u3).x);                               \
+    const f16vec2 _p7 = unpackFloat2x16((u3).y);                               \
     (dst)[0] = _p0.x;                                                          \
     (dst)[1] = _p0.y;                                                          \
     (dst)[2] = _p1.x;                                                          \
@@ -39,18 +39,19 @@
 #define COMPUTE_K_TILE()                                                       \
   do {                                                                         \
     [[unroll]] for (uint j = 0u; j < 4u; ++j) {                                \
-      const uint ac_mask = j << 1u;                                            \
-      const uint a0 = a_read_base ^ ac_mask;                                   \
-      const uint a1 = a_read_base ^ (ac_mask | 1u);                            \
+      const uint ac0 = (((j << 1u) ^ a_r_lo3) << 1u) | a_r_bit0;               \
+      const uint ac1 = ((((j << 1u) | 1u) ^ a_r_lo3) << 1u) | a_r_bit0;        \
       [[unroll]] for (uint e = 0u; e < 2u; ++e) {                              \
-        const uint e_off = e << 7u;                                            \
-        UNPACK_MAT_U4(a_frag[e], smem[a0 + e_off], smem[a1 + e_off]);          \
+        const uint r_off = a_read_row_off + (e << 8u);                         \
+        UNPACK_MAT_U2(a_frag[e], smem[r_off + ac0], smem[r_off + (ac0 ^ 1u)],  \
+                      smem[r_off + ac1], smem[r_off + (ac1 ^ 1u)]);            \
       }                                                                        \
-      const uint b0 = b_read_base ^ ac_mask;                                   \
-      const uint b1 = b_read_base ^ (ac_mask | 1u);                            \
+      const uint bc0 = (((j << 1u) ^ b_r_lo3) << 1u) | b_r_bit0;               \
+      const uint bc1 = ((((j << 1u) | 1u) ^ b_r_lo3) << 1u) | b_r_bit0;        \
       [[unroll]] for (uint l = 0u; l < 4u; ++l) {                              \
-        const uint l_off = l << 7u;                                            \
-        UNPACK_MAT_U4(b_frag, smem[b0 + l_off], smem[b1 + l_off]);             \
+        const uint b_off = b_read_row_off + (l << 8u);                         \
+        UNPACK_MAT_U2(b_frag, smem[b_off + bc0], smem[b_off + (bc0 ^ 1u)],     \
+                      smem[b_off + bc1], smem[b_off + (bc1 ^ 1u)]);            \
         [[unroll]] for (uint e = 0u; e < 2u; ++e) {                            \
           c_frag[e][l] = coopMatMulAdd(b_frag, a_frag[e], c_frag[e][l]);       \
         }                                                                      \
@@ -75,7 +76,7 @@ layout(std430, set = 0, binding = 3) readonly restrict buffer PadToken {
 layout(std430, set = 0, binding = 4) writeonly restrict buffer C {
   uvec4 buffer_c[];
 };
-shared uvec4 smem[1536];
+shared uvec2 smem[3072];
 void main() {
   const uint tid = gl_LocalInvocationID.x;
   const uint block_id = gl_WorkGroupID.y * 30u + gl_WorkGroupID.x;
@@ -99,9 +100,10 @@ void main() {
   const uint load_c = tid & 7u;
   uint a_idx = 320u * (block_row + load_r0) + load_c;
   uint b_idx = 320u * (block_n_row + load_r0) + load_c;
-  const uint a_w_idx0 = (load_r0 << 3u) | (load_c ^ (load_r0 & 7u));
-  const uint b_w_idx0 = 512u + (load_r0 << 3u) +
-                        (load_c ^ ((load_r0 & 7u) ^ ((load_r0 >> 1u) & 4u)));
+  const uint w_c0 =
+      ((load_c ^ (load_r0 & 7u)) << 1u) | ((load_r0 ^ (load_r0 >> 3u)) & 1u);
+  const uint w_idx0 = (load_r0 << 4u) + w_c0;
+  const uint w_idx1 = w_idx0 ^ 1u;
   {
     uvec4 b_init[8];
     uvec4 a_init[4];
@@ -112,20 +114,27 @@ void main() {
       a_init[j] = buffer_a[a_idx + 5120u * j];
     }
     [[unroll]] for (uint j = 0u; j < 8u; ++j) {
-      smem[b_w_idx0 + (j << 7u)] = b_init[j];
+      const uint off = 1024u + (j << 8u);
+      smem[w_idx0 + off] = b_init[j].xy;
+      smem[w_idx1 + off] = b_init[j].zw;
     }
     [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-      smem[a_w_idx0 + (j << 7u)] = a_init[j];
+      const uint off = j << 8u;
+      smem[w_idx0 + off] = a_init[j].xy;
+      smem[w_idx1 + off] = a_init[j].zw;
     }
   }
   barrier();
   const uint sg_m = sg_id >> 1u;
   const uint sg_n = sg_id & 1u;
   const uint a_row_base = (sg_m << 5u) + lane_row;
-  const uint a_read_base = (a_row_base << 3u) | (lane_row & 7u);
+  const uint a_read_row_off = a_row_base << 4u;
+  const uint a_r_lo3 = lane_row & 7u;
+  const uint a_r_bit0 = (lane_row ^ (lane_row >> 3u)) & 1u;
   const uint perm_row = ((lane_row & 1u) << 3u) | (lane_row >> 1u);
-  const uint perm_swiz = (lane_row >> 1u) ^ ((lane_row & 1u) << 2u);
-  const uint b_read_base = 512u + (((sg_n << 6u) + perm_row) << 3u) + perm_swiz;
+  const uint b_read_row_off = 1024u + (((sg_n << 6u) + perm_row) << 4u);
+  const uint b_r_lo3 = lane_row >> 1u;
+  const uint b_r_bit0 = ((lane_row >> 1u) ^ lane_row) & 1u;
   MatA a_frag[2];
   MatB b_frag;
   MatAcc c_frag[2][4];
@@ -146,36 +155,53 @@ void main() {
     COMPUTE_K_TILE();
     barrier();
     [[unroll]] for (uint j = 0u; j < 8u; ++j) {
-      smem[b_w_idx0 + (j << 7u)] = b_prefetch[j];
+      const uint off = 1024u + (j << 8u);
+      smem[w_idx0 + off] = b_prefetch[j].xy;
+      smem[w_idx1 + off] = b_prefetch[j].zw;
     }
     [[unroll]] for (uint j = 0u; j < 4u; ++j) {
-      smem[a_w_idx0 + (j << 7u)] = a_prefetch[j];
+      const uint off = j << 8u;
+      smem[w_idx0 + off] = a_prefetch[j].xy;
+      smem[w_idx1 + off] = a_prefetch[j].zw;
     }
     barrier();
   }
   COMPUTE_K_TILE();
   const uint col_u4_base = block_col_u4 + (sg_n << 3u) + ((tid >> 4u) & 1u);
   const uint row_base = block_row + a_row_base;
+  uvec4 bias_raw[4];
+  uvec4 pad_val[4];
   [[unroll]] for (uint l = 0u; l < 4u; ++l) {
-    const uint col_u4 = col_u4_base + (l << 1u);
-    const uvec4 bias_raw = buffer_bias[col_u4];
-    const vec2 b0 = unpackHalf2x16(bias_raw.x);
-    const vec2 b1 = unpackHalf2x16(bias_raw.y);
-    const vec2 b2 = unpackHalf2x16(bias_raw.z);
-    const vec2 b3 = unpackHalf2x16(bias_raw.w);
-    const uvec4 pad_val = buffer_pad[col_u4];
+    bias_raw[l] = buffer_bias[col_u4_base + (l << 1u)];
+  }
+  [[unroll]] for (uint l = 0u; l < 4u; ++l) {
+    pad_val[l] = buffer_pad[col_u4_base + (l << 1u)];
+  }
+  uvec4 out_c[2][4];
+  [[unroll]] for (uint l = 0u; l < 4u; ++l) {
+    const vec2 b0 = unpackHalf2x16(bias_raw[l].x);
+    const vec2 b1 = unpackHalf2x16(bias_raw[l].y);
+    const vec2 b2 = unpackHalf2x16(bias_raw[l].z);
+    const vec2 b3 = unpackHalf2x16(bias_raw[l].w);
     [[unroll]] for (uint e = 0u; e < 2u; ++e) {
       const uint row_idx = row_base + (e << 4u);
-      const uint c_idx = row_idx * 480u + col_u4;
       if (row_idx < pc.valid_len) {
         const MatAcc d = c_frag[e][l];
-        buffer_c[c_idx] = uvec4(packHalf2x16(vec2(d[0], d[1]) + b0),
-                                packHalf2x16(vec2(d[2], d[3]) + b1),
-                                packHalf2x16(vec2(d[4], d[5]) + b2),
-                                packHalf2x16(vec2(d[6], d[7]) + b3));
+        out_c[e][l] = uvec4(packHalf2x16(vec2(d[0], d[1]) + b0),
+                            packHalf2x16(vec2(d[2], d[3]) + b1),
+                            packHalf2x16(vec2(d[4], d[5]) + b2),
+                            packHalf2x16(vec2(d[6], d[7]) + b3));
       } else {
-        buffer_c[c_idx] = pad_val;
+        out_c[e][l] = pad_val[l];
       }
     }
+  }
+  const uint c_base = row_base * 480u + col_u4_base;
+  const uint c_base_e1 = c_base + 7680u;
+  [[unroll]] for (uint l = 0u; l < 4u; ++l) {
+    buffer_c[c_base + (l << 1u)] = out_c[0][l];
+  }
+  [[unroll]] for (uint l = 0u; l < 4u; ++l) {
+    buffer_c[c_base_e1 + (l << 1u)] = out_c[1][l];
   }
 }
