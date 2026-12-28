@@ -9,7 +9,8 @@ layout(push_constant) uniform PushConstants {
   uint64_t seed;
   uint num_uvec4;
   uint _pad;
-} pc;
+}
+pc;
 uint64_t splitmix64(uint64_t z) {
   z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9UL;
   z = (z ^ (z >> 27)) * 0x94D049BB133111EBUL;
@@ -24,13 +25,17 @@ uint box_muller_pair(uint64_t r) {
 }
 void main() {
   const uint gid = gl_GlobalInvocationID.x;
-  if (gid >= pc.num_uvec4) return;
+  if (gid >= pc.num_uvec4)
+    return;
   const uint64_t GAMMA = 0x9E3779B97F4A7C15UL;
   uint64_t state = pc.seed + ((uint64_t(gid) << 2) | 1UL) * GAMMA;
   uvec4 res;
-  res.x = box_muller_pair(splitmix64(state)); state += GAMMA;
-  res.y = box_muller_pair(splitmix64(state)); state += GAMMA;
-  res.z = box_muller_pair(splitmix64(state)); state += GAMMA;
+  res.x = box_muller_pair(splitmix64(state));
+  state += GAMMA;
+  res.y = box_muller_pair(splitmix64(state));
+  state += GAMMA;
+  res.z = box_muller_pair(splitmix64(state));
+  state += GAMMA;
   res.w = box_muller_pair(splitmix64(state));
   out_u4[gid] = res;
 }
