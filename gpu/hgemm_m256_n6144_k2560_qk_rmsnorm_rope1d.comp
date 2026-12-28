@@ -211,8 +211,6 @@ void main() {
         vec4(unpackHalf2x16(g_hi_raw.x), unpackHalf2x16(g_hi_raw.y));
     const vec4 g_hi1 =
         vec4(unpackHalf2x16(g_hi_raw.z), unpackHalf2x16(g_hi_raw.w));
-    // Precomputed 2^(n * (-19.9315685693 / 64.0)) for n = 0..7;
-    // base_freq uses -19.9315685693 / 8.0 = -2.4914460712f
     const float base_freq = exp2(float(lane_8) * -2.4914460712f);
     const vec4 inv_freq0 =
         base_freq * vec4(1.0f, 0.80584219f, 0.64938163f, 0.52329911f);
