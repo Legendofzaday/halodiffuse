@@ -1,0 +1,151 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#define MatA coopmat<float16_t, gl_ScopeSubgroup, 16u, 16u, gl_MatrixUseB>
+#define MatB coopmat<float16_t, gl_ScopeSubgroup, 16u, 16u, gl_MatrixUseA>
+#define MatAcc                                                                 \
+  coopmat<float, gl_ScopeSubgroup, 16u, 16u, gl_MatrixUseAccumulator>
+#define UNPACK_MAT_U4(dst, u0, u1)                                             \
+  do {                                                                         \
+    const f16vec2 _p0 = unpackFloat2x16((u0).x);                               \
+    const f16vec2 _p1 = unpackFloat2x16((u0).y);                               \
+    const f16vec2 _p2 = unpackFloat2x16((u0).z);                               \
+    const f16vec2 _p3 = unpackFloat2x16((u0).w);                               \
+    const f16vec2 _p4 = unpackFloat2x16((u1).x);                               \
+    const f16vec2 _p5 = unpackFloat2x16((u1).y);                               \
+    const f16vec2 _p6 = unpackFloat2x16((u1).z);                               \
+    const f16vec2 _p7 = unpackFloat2x16((u1).w);                               \
+    (dst)[0] = _p0.x;                                                          \
+    (dst)[1] = _p0.y;                                                          \
+    (dst)[2] = _p1.x;                                                          \
+    (dst)[3] = _p1.y;                                                          \
+    (dst)[4] = _p2.x;                                                          \
+    (dst)[5] = _p2.y;                                                          \
+    (dst)[6] = _p3.x;                                                          \
+    (dst)[7] = _p3.y;                                                          \
+    (dst)[8] = _p4.x;                                                          \
+    (dst)[9] = _p4.y;                                                          \
+    (dst)[10] = _p5.x;                                                         \
+    (dst)[11] = _p5.y;                                                         \
+    (dst)[12] = _p6.x;                                                         \
+    (dst)[13] = _p6.y;                                                         \
+    (dst)[14] = _p7.x;                                                         \
+    (dst)[15] = _p7.y;                                                         \
+  } while (false)
+#define COMPUTE_K_TILE()                                                       \
+  do {                                                                         \
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) {                                \
+      const uint ac_mask = j << 1u;                                            \
+      const uint a0 = a_read_base ^ ac_mask;                                   \
+      const uint a1 = a_read_base ^ (ac_mask | 1u);                            \
+      [[unroll]] for (uint e = 0u; e < 2u; ++e) {                              \
+        const uint e_off = e << 7u;                                            \
+        UNPACK_MAT_U4(a_frag[e], smem[a0 + e_off], smem[a1 + e_off]);          \
+      }                                                                        \
+      const uint j_off = j << 8u;                                              \
+      [[unroll]] for (uint l = 0u; l < 4u; ++l) {                              \
+        const uint bc_mask = l << 1u;                                          \
+        UNPACK_MAT_U4(b_frag, smem[(b_read_base ^ bc_mask) + j_off],           \
+                      smem[(b_read_base ^ (bc_mask | 1u)) + j_off]);           \
+        [[unroll]] for (uint e = 0u; e < 2u; ++e) {                            \
+          c_frag[e][l] = coopMatMulAdd(b_frag, a_frag[e], c_frag[e][l]);       \
+        }                                                                      \
+      }                                                                        \
+    }                                                                          \
+  } while (false)
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set = 0, binding = 0) readonly restrict buffer A {
+  uvec4 buffer_a[];
+};
+layout(std430, set = 0, binding = 1) readonly restrict buffer B {
+  uvec4 buffer_b[];
+};
+layout(std430, set = 0, binding = 2) restrict buffer C { uvec4 buffer_c[]; };
+shared uvec4 smem[1536];
+void main() {
+  const uint tid = gl_LocalInvocationID.x;
+  const uint sg_id = gl_SubgroupID;
+  const uint block_id = gl_WorkGroupID.y * 20u + gl_WorkGroupID.x;
+  const uint block_n = block_id >> 2u;
+  const uint block_m = block_id & 3u;
+  const uint block_row = block_m << 6u;
+  const uint block_col_u4 = block_n << 4u;
+  const uint lane_row = tid & 15u;
+  const uint a_load_r0 = tid >> 3u;
+  const uint a_load_c = tid & 7u;
+  const uint b_load_r0 = tid >> 4u;
+  const uint b_load_c = tid & 15u;
+  uint a_idx = ((block_row + a_load_r0) << 9u) + a_load_c;
+  uint b_idx = 320u * b_load_r0 + block_col_u4 + b_load_c;
+  const uint a_w_idx0 = (a_load_r0 << 3u) | (a_load_c ^ (a_load_r0 & 7u));
+  const uint b_w_idx0 = (512u + (b_load_r0 << 4u)) | (b_load_c ^ b_load_r0);
+  {
+    uvec4 b_init[8];
+    uvec4 a_init[4];
+    [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+      b_init[j] = buffer_b[b_idx + 2560u * j];
+    }
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+      a_init[j] = buffer_a[a_idx + (j << 13u)];
+    }
+    [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+      smem[b_w_idx0 + (j << 7u)] = b_init[j];
+    }
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+      smem[a_w_idx0 + (j << 7u)] = a_init[j];
+    }
+  }
+  barrier();
+  const uint sg_m = sg_id >> 1u;
+  const uint sg_n = sg_id & 1u;
+  const uint a_row_base = (sg_m << 5u) + lane_row;
+  const uint a_read_base = (a_row_base << 3u) | (lane_row & 7u);
+  const uint b_read_base =
+      (512u + (lane_row << 4u)) | ((sg_n << 3u) | (lane_row & 7u));
+  MatA a_frag[2];
+  MatB b_frag;
+  MatAcc c_frag[2][4];
+  [[unroll]] for (uint e = 0u; e < 2u; ++e) {
+    [[unroll]] for (uint l = 0u; l < 4u; ++l) { c_frag[e][l] = MatAcc(0.0); }
+  }
+  for (uint i = 0u; i < 63u; ++i) {
+    a_idx += 8u;
+    b_idx += 20480u;
+    uvec4 b_prefetch[8];
+    uvec4 a_prefetch[4];
+    [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+      b_prefetch[j] = buffer_b[b_idx + 2560u * j];
+    }
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+      a_prefetch[j] = buffer_a[a_idx + (j << 13u)];
+    }
+    COMPUTE_K_TILE();
+    barrier();
+    [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+      smem[b_w_idx0 + (j << 7u)] = b_prefetch[j];
+    }
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+      smem[a_w_idx0 + (j << 7u)] = a_prefetch[j];
+    }
+    barrier();
+  }
+  COMPUTE_K_TILE();
+  const uint c_base = (block_row + a_row_base) * 320u + block_col_u4 +
+                      (sg_n << 3u) + ((tid >> 4u) & 1u);
+  [[unroll]] for (uint l = 0u; l < 4u; ++l) {
+    [[unroll]] for (uint e = 0u; e < 2u; ++e) {
+      const uint c_idx = c_base + (e * 5120u + (l << 1u));
+      const uvec4 res = buffer_c[c_idx];
+      const MatAcc d = c_frag[e][l];
+      buffer_c[c_idx] =
+          uvec4(packHalf2x16(vec2(d[0], d[1]) + unpackHalf2x16(res.x)),
+                packHalf2x16(vec2(d[2], d[3]) + unpackHalf2x16(res.y)),
+                packHalf2x16(vec2(d[4], d[5]) + unpackHalf2x16(res.z)),
+                packHalf2x16(vec2(d[6], d[7]) + unpackHalf2x16(res.w)));
+    }
+  }
+}
