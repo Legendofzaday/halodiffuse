@@ -44,7 +44,7 @@ const uint TILE_K = 16u;
     (dst)[15] = _p7.y;                                                         \
   } while (false)
 
-// 4 K-steps (BK=64) x (2 M-tiles x 4 N-tiles per subgroup = 32 WMMAs/subgroup)
+
 #define COMPUTE_K_TILE()                                                       \
   do {                                                                         \
     [[unroll]] for (uint j = 0u; j < 4u; ++j) {                                \
@@ -72,58 +72,58 @@ const uint TILE_K = 16u;
     }                                                                          \
   } while (false)
 
-// Dispatch: (48, 4, 1) with Wave32 (4 subgroups/WG, 2 WGs/CU = 4 subgroups/SIMD)
+
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly restrict buffer A {
-  uvec4 buffer_a[]; // [256, 2560] fp16 -> [256, 320] uvec4
+  uvec4 buffer_a[]; 
 };
 layout(std430, set = 0, binding = 1) readonly restrict buffer B {
-  uvec4 buffer_b[]; // [2560, 6144] fp16 WMMA 16x16 pre-packed -> [2560, 768] uvec4
+  uvec4 buffer_b[]; 
 };
 layout(std430, set = 0, binding = 2) writeonly restrict buffer C {
-  uvec4 buffer_c[]; // [256, 6144] fp16 -> [256, 768] uvec4 (Q:0..31, K:32..39, V:40..47)
+  uvec4 buffer_c[]; 
 };
 layout(std430, set = 0, binding = 3) readonly restrict buffer GammaQ {
-  uvec4 gamma_q[]; // [128] fp16 -> [16] uvec4
+  uvec4 gamma_q[]; 
 };
 layout(std430, set = 0, binding = 4) readonly restrict buffer GammaK {
-  uvec4 gamma_k[]; // [128] fp16 -> [16] uvec4
+  uvec4 gamma_k[]; 
 };
 
-// 32 KB exact LDS (2 WGs/CU)
+
 shared uvec2 smem[4096];
 
 void main() {
   const uint tid = gl_LocalInvocationID.x;
-  const uint sg_id = gl_SubgroupID; // 0..3 (Wave32 uniform)
+  const uint sg_id = gl_SubgroupID; 
 
-  // M-inner ordering over 48 heads x 4 M-tiles for 4x L2 reuse of B
+  
   const uint block_id = gl_WorkGroupID.y * 48u + gl_WorkGroupID.x;
-  const uint block_n = block_id >> 2u; // 0..47 (head index)
-  const uint block_m = block_id & 3u;  // 0..3  (M-tile index)
+  const uint block_n = block_id >> 2u; 
+  const uint block_m = block_id & 3u;  
   const uint block_row = block_m << 6u;
   const uint head_u4 = block_n << 4u;
 
   const uint lane_row = tid & 15u;
 
-  // Global loads: A = 4 uvec4/thread (64x64 fp16), B = 8 uvec4/thread (64x128 fp16)
-  const uint a_load_r0 = tid >> 3u;  // 0..15
-  const uint a_load_c = tid & 7u;    // 0..7
-  const uint b_load_r0 = tid >> 4u;  // 0..7
-  const uint b_load_c = tid & 15u;   // 0..15
+  
+  const uint a_load_r0 = tid >> 3u;  
+  const uint a_load_c = tid & 7u;    
+  const uint b_load_r0 = tid >> 4u;  
+  const uint b_load_c = tid & 15u;   
 
   uint a_idx = 320u * (block_row + a_load_r0) + a_load_c;
   uint b_idx = 768u * b_load_r0 + head_u4 + b_load_c;
 
-  // Bank-conflict-free uvec2 LDS write addresses
-  // A steps by +16 rows -> swizzle bits invariant across j=0..3
+  
+  
   const uint a_w_c0 = ((a_load_c ^ (a_load_r0 & 7u)) << 1u) |
                       ((a_load_r0 ^ (a_load_r0 >> 3u)) & 1u);
   const uint a_w_idx0 = (a_load_r0 << 4u) + a_w_c0;
   const uint a_w_idx1 = (a_load_r0 << 4u) + (a_w_c0 ^ 1u);
 
-  // B steps by +8 rows -> even j uses b_w_c_ev, odd j flips bits 4 & 0 (^ 17u)
+  
   const uint b_w_c_ev =
       ((b_load_c ^ b_load_r0) << 1u) | ((b_load_c >> 3u) & 1u);
   const uint b_w_row0 = 1024u + (b_load_r0 << 5u);
@@ -132,7 +132,7 @@ void main() {
   const uint b_w_od0 = b_w_row0 + (b_w_c_ev ^ 17u);
   const uint b_w_od1 = b_w_row0 + (b_w_c_ev ^ 16u);
 
-  // Prologue: load K=0..63 (B first, then A)
+  
   {
     uvec4 b_init[8];
     uvec4 a_init[4];
@@ -159,7 +159,7 @@ void main() {
   }
   barrier();
 
-  // Subgroup tile assignment: 2 in M (sg_m: 0..1) x 2 in N (sg_n: 0..1)
+  
   const uint sg_m = sg_id >> 1u;
   const uint sg_n = sg_id & 1u;
   const uint a_row_base = (sg_m << 5u) + lane_row;
@@ -167,7 +167,7 @@ void main() {
   const uint a_r_lo3 = lane_row & 7u;
   const uint a_r_bit0 = (lane_row ^ (lane_row >> 3u)) & 1u;
 
-  const uint b_col_base = sg_n << 3u; // uniform SGPR: 0 or 8
+  const uint b_col_base = sg_n << 3u; 
   const uint b_read_row_base = 1024u + (lane_row << 5u);
   const uint b_r_bit0 = ((lane_row >> 3u) ^ sg_n) & 1u;
 
@@ -180,7 +180,7 @@ void main() {
     }
   }
 
-  // Main K-loop: 39 iterations (0..2432, step 64), 12 VMEM loads overlapped with 32 WMMAs
+  
   for (uint i = 0u; i < 2496u; i += 64u) {
     a_idx += 8u;
     b_idx += 49152u;
@@ -214,15 +214,15 @@ void main() {
     barrier();
   }
 
-  // Peeled final K-tile (i = 2496..2559)
+  
   COMPUTE_K_TILE();
 
-  // Workgroup-uniform branch: Q(0..31), K(32..39) -> fused RMSNorm + RoPE1D; V(40..47) -> raw store
+  
   if (block_n < 40u) {
     barrier();
 
-    // Branchless FP32 staging: sg_n==0 -> smem[0..2047] (lo), sg_n==1 -> smem[2048..4095] (hi)
-    const uint smem_half_base = sg_n << 11u; // uniform SGPR: 0 or 2048
+    
+    const uint smem_half_base = sg_n << 11u; 
     const uint w_half = (tid >> 4u) & 1u;
     const uint w_col_u2_base = w_half << 2u;
 
@@ -242,9 +242,9 @@ void main() {
     }
     barrier();
 
-    // Epilogue: 8 lanes/row -> 16 rows/step x 4 steps = 64 rows
+    
     const uint lane_8 = tid & 7u;
-    const uint row_base = tid >> 3u; // 0..15 (invariant mod 16 across it=0..3)
+    const uint row_base = tid >> 3u; 
     const uint r_c2 = (lane_8 << 2u) ^ ((lane_8 & 4u) >> 1u) ^ row_base;
     const uint r_base_off = row_base << 5u;
 
@@ -314,7 +314,7 @@ void main() {
           packHalf2x16(out_hi1.xy), packHalf2x16(out_hi1.zw));
     }
   } else {
-    // V heads (block_n 40..47): direct packed uvec4 store, zero barriers
+    
     const uint c_r_base = block_row + a_row_base;
     const uint c_c_u4_base = head_u4 + b_col_base + ((tid >> 4u) & 1u);
     [[unroll]] for (uint l = 0u; l < 4u; ++l) {
