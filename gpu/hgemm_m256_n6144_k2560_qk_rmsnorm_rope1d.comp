@@ -1,0 +1,235 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#define MatA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define MatB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MatAcc coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define UNPACK_MAT(dst, u0, u1)                                                \
+  do {                                                                         \
+    const f16vec2 _p0 = unpackFloat2x16((u0).x);                               \
+    const f16vec2 _p1 = unpackFloat2x16((u0).y);                               \
+    const f16vec2 _p2 = unpackFloat2x16((u0).z);                               \
+    const f16vec2 _p3 = unpackFloat2x16((u0).w);                               \
+    const f16vec2 _p4 = unpackFloat2x16((u1).x);                               \
+    const f16vec2 _p5 = unpackFloat2x16((u1).y);                               \
+    const f16vec2 _p6 = unpackFloat2x16((u1).z);                               \
+    const f16vec2 _p7 = unpackFloat2x16((u1).w);                               \
+    (dst)[0] = _p0.x;                                                          \
+    (dst)[1] = _p0.y;                                                          \
+    (dst)[2] = _p1.x;                                                          \
+    (dst)[3] = _p1.y;                                                          \
+    (dst)[4] = _p2.x;                                                          \
+    (dst)[5] = _p2.y;                                                          \
+    (dst)[6] = _p3.x;                                                          \
+    (dst)[7] = _p3.y;                                                          \
+    (dst)[8] = _p4.x;                                                          \
+    (dst)[9] = _p4.y;                                                          \
+    (dst)[10] = _p5.x;                                                         \
+    (dst)[11] = _p5.y;                                                         \
+    (dst)[12] = _p6.x;                                                         \
+    (dst)[13] = _p6.y;                                                         \
+    (dst)[14] = _p7.x;                                                         \
+    (dst)[15] = _p7.y;                                                         \
+  } while (false)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(std430, set = 0, binding = 0) readonly restrict buffer A {
+  uvec4 buffer_a[];
+};
+layout(std430, set = 0, binding = 1) readonly restrict buffer B {
+  uvec4 buffer_b[];
+};
+layout(std430, set = 0, binding = 2) writeonly restrict buffer C {
+  uvec4 buffer_c[];
+};
+layout(std430, set = 0, binding = 3) readonly restrict buffer GammaQ {
+  uvec4 gamma_q[];
+};
+layout(std430, set = 0, binding = 4) readonly restrict buffer GammaK {
+  uvec4 gamma_k[];
+};
+shared uvec4 a_lds[128][16];
+shared uvec4 b_lds[128][16];
+void main() {
+  const uint tid = gl_LocalInvocationID.x;
+  const uint block_id = gl_WorkGroupID.y * 48u + gl_WorkGroupID.x;
+  const uint s_outer = block_id >> 2u;
+  const uint s_inner = block_id & 3u;
+  const uint block_m = s_inner >> 1u;
+  const uint block_n = (s_outer << 1u) + (block_m ^ (s_inner & 1u));
+  const uint block_row = block_m << 7u;
+  const uint head_u4 = block_n << 4u;
+  const uint lane_row = tid & 15u;
+  const uint load_r_base = tid >> 4u;
+  const uint load_c_swz = lane_row ^ load_r_base;
+  uint a_idx = 320u * (block_row + load_r_base) + lane_row;
+  uint b_idx = 768u * load_r_base + head_u4 + lane_row;
+  uvec4 a_prefetch[8];
+  uvec4 b_prefetch[8];
+  [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+    b_prefetch[j] = buffer_b[b_idx + 12288u * j];
+  }
+  [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+    a_prefetch[j] = buffer_a[a_idx + 5120u * j];
+  }
+  [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+    const uint r = load_r_base + (j << 4u);
+    a_lds[r][load_c_swz] = a_prefetch[j];
+    b_lds[r][load_c_swz] = b_prefetch[j];
+  }
+  barrier();
+  MatA a_frag[2];
+  MatB b_frag[2];
+  MatAcc c_frag[2][4];
+  [[unroll]] for (uint e = 0u; e < 2u; ++e) {
+    [[unroll]] for (uint l = 0u; l < 4u; ++l) { c_frag[e][l] = MatAcc(0.0); }
+  }
+  const uint a_row_base = ((tid >> 1u) & ~31u) + lane_row;
+  const uint b_col_base = (tid >> 2u) & 8u;
+  for (uint i = 0u; i < 2560u; i += 128u) {
+    const bool next = i + 128u < 2560u;
+    if (next) {
+      [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+        b_prefetch[j] = buffer_b[b_idx + 12288u * j + 98304u];
+      }
+      [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+        a_prefetch[j] = buffer_a[a_idx + 5120u * j + 16u];
+      }
+    }
+    [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+      const uint a_c0 = (j << 1u) ^ lane_row;
+      const uint a_c1 = a_c0 ^ 1u;
+      [[unroll]] for (uint e = 0u; e < 2u; ++e) {
+        const uint r = a_row_base + (e << 4u);
+        UNPACK_MAT(a_frag[e], a_lds[r][a_c0], a_lds[r][a_c1]);
+      }
+      const uint b_r = (j << 4u) + lane_row;
+      {
+        const uint b_c0 = b_col_base ^ lane_row;
+        UNPACK_MAT(b_frag[0], b_lds[b_r][b_c0], b_lds[b_r][b_c0 ^ 1u]);
+      }
+      [[unroll]] for (uint l = 0u; l < 4u; ++l) {
+        if (l < 3u) {
+          const uint b_c0 = (b_col_base + ((l + 1u) << 1u)) ^ lane_row;
+          UNPACK_MAT(b_frag[(l + 1u) & 1u], b_lds[b_r][b_c0],
+                     b_lds[b_r][b_c0 ^ 1u]);
+        }
+        const uint cur = l & 1u;
+        [[unroll]] for (uint e = 0u; e < 2u; ++e) {
+          c_frag[e][l] = coopMatMulAdd(b_frag[cur], a_frag[e], c_frag[e][l]);
+        }
+      }
+    }
+    if (next) {
+      barrier();
+      a_idx += 16u;
+      b_idx += 98304u;
+      [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+        const uint r = load_r_base + (j << 4u);
+        a_lds[r][load_c_swz] = a_prefetch[j];
+        b_lds[r][load_c_swz] = b_prefetch[j];
+      }
+      barrier();
+    }
+  }
+  if (block_n < 40u) {
+    barrier();
+    const uint w_half = (tid >> 4u) & 1u;
+    const bool is_hi_wave = ((tid >> 5u) & 1u) != 0u;
+    [[unroll]] for (uint e = 0u; e < 2u; ++e) {
+      const uint r = a_row_base + (e << 4u);
+      [[unroll]] for (uint l = 0u; l < 4u; ++l) {
+        const uint col_u4 = (l << 2u) + (w_half << 1u);
+        const uint c0 = (col_u4 ^ (l >> 1u)) ^ lane_row;
+        const uint c1 = c0 ^ 1u;
+        const uvec4 v0 =
+            floatBitsToUint(vec4(c_frag[e][l][0], c_frag[e][l][1],
+                                 c_frag[e][l][2], c_frag[e][l][3]));
+        const uvec4 v1 =
+            floatBitsToUint(vec4(c_frag[e][l][4], c_frag[e][l][5],
+                                 c_frag[e][l][6], c_frag[e][l][7]));
+        if (is_hi_wave) {
+          b_lds[r][c0] = v0;
+          b_lds[r][c1] = v1;
+        } else {
+          a_lds[r][c0] = v0;
+          a_lds[r][c1] = v1;
+        }
+      }
+    }
+    barrier();
+    const uint lane_8 = tid & 7u;
+    const uint row_base = tid >> 3u;
+    const uint lds_c0 = ((lane_8 << 1u) ^ (lane_8 >> 2u)) ^ (row_base & 15u);
+    const uint lds_c1 = lds_c0 ^ 1u;
+    const bool is_k = block_n >= 32u;
+    const uvec4 g_lo_raw = is_k ? gamma_k[lane_8] : gamma_q[lane_8];
+    const uvec4 g_hi_raw = is_k ? gamma_k[8u + lane_8] : gamma_q[8u + lane_8];
+    const vec4 g_lo0 =
+        vec4(unpackHalf2x16(g_lo_raw.x), unpackHalf2x16(g_lo_raw.y));
+    const vec4 g_lo1 =
+        vec4(unpackHalf2x16(g_lo_raw.z), unpackHalf2x16(g_lo_raw.w));
+    const vec4 g_hi0 =
+        vec4(unpackHalf2x16(g_hi_raw.x), unpackHalf2x16(g_hi_raw.y));
+    const vec4 g_hi1 =
+        vec4(unpackHalf2x16(g_hi_raw.z), unpackHalf2x16(g_hi_raw.w));
+    const vec4 j0 = vec4(lane_8 << 3u) + vec4(0.0f, 1.0f, 2.0f, 3.0f);
+    const vec4 j1 = vec4(lane_8 << 3u) + vec4(4.0f, 5.0f, 6.0f, 7.0f);
+    const vec4 inv_freq0 = exp2(j0 * (-19.9315685693f / 64.0f));
+    const vec4 inv_freq1 = exp2(j1 * (-19.9315685693f / 64.0f));
+    [[unroll]] for (uint it = 0u; it < 4u; ++it) {
+      const uint local_row = row_base + (it << 5u);
+      const vec4 v_lo0 = uintBitsToFloat(a_lds[local_row][lds_c0]);
+      const vec4 v_lo1 = uintBitsToFloat(a_lds[local_row][lds_c1]);
+      const vec4 v_hi0 = uintBitsToFloat(b_lds[local_row][lds_c0]);
+      const vec4 v_hi1 = uintBitsToFloat(b_lds[local_row][lds_c1]);
+      const float sq0 = dot(v_lo0, v_lo0) + dot(v_hi0, v_hi0);
+      const float sq1 = dot(v_lo1, v_lo1) + dot(v_hi1, v_hi1);
+      float sum_sq = sq0 + sq1;
+      sum_sq += subgroupShuffleXor(sum_sq, 4u);
+      sum_sq += subgroupShuffleXor(sum_sq, 2u);
+      sum_sq += subgroupShuffleXor(sum_sq, 1u);
+      const float rstd = inversesqrt(fma(sum_sq, 0.0078125f, 1e-6f));
+      const vec4 q_lo0 = v_lo0 * rstd * g_lo0;
+      const vec4 q_lo1 = v_lo1 * rstd * g_lo1;
+      const vec4 q_hi0 = v_hi0 * rstd * g_hi0;
+      const vec4 q_hi1 = v_hi1 * rstd * g_hi1;
+      const uint pos = block_row + local_row;
+      const float fpos = float(pos);
+      const vec4 theta0 = fpos * inv_freq0;
+      const vec4 theta1 = fpos * inv_freq1;
+      const vec4 c0 = cos(theta0);
+      const vec4 s0 = sin(theta0);
+      const vec4 c1 = cos(theta1);
+      const vec4 s1 = sin(theta1);
+      const vec4 out_lo0 = fma(q_lo0, c0, -q_hi0 * s0);
+      const vec4 out_lo1 = fma(q_lo1, c1, -q_hi1 * s1);
+      const vec4 out_hi0 = fma(q_hi0, c0, q_lo0 * s0);
+      const vec4 out_hi1 = fma(q_hi1, c1, q_lo1 * s1);
+      const uint c_off = pos * 768u + head_u4 + lane_8;
+      buffer_c[c_off] =
+          uvec4(packHalf2x16(out_lo0.xy), packHalf2x16(out_lo0.zw),
+                packHalf2x16(out_lo1.xy), packHalf2x16(out_lo1.zw));
+      buffer_c[c_off + 8u] =
+          uvec4(packHalf2x16(out_hi0.xy), packHalf2x16(out_hi0.zw),
+                packHalf2x16(out_hi1.xy), packHalf2x16(out_hi1.zw));
+    }
+  } else {
+    const uint c_r_base = block_row + a_row_base;
+    const uint c_c_u4_base = head_u4 + b_col_base + ((tid >> 4u) & 1u);
+    [[unroll]] for (uint l = 0u; l < 4u; ++l) {
+      const uint col_u4 = c_c_u4_base + (l << 1u);
+      [[unroll]] for (uint e = 0u; e < 2u; ++e) {
+        const uint row_idx = c_r_base + (e << 4u);
+        const MatAcc d = c_frag[e][l];
+        buffer_c[row_idx * 768u + col_u4] = uvec4(
+            packHalf2x16(vec2(d[0], d[1])), packHalf2x16(vec2(d[2], d[3])),
+            packHalf2x16(vec2(d[4], d[5])), packHalf2x16(vec2(d[6], d[7])));
+      }
+    }
+  }
+}
