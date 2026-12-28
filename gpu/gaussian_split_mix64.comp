@@ -16,18 +16,19 @@ uint64_t splitmix64(uint64_t z) {
   return z ^ (z >> 31);
 }
 uint box_muller_pair(uint64_t r) {
-  const float u1 = (float(uint(r >> 41)) + 0.5) * (1.0 / 8388608.0);
-  const float u2 = float(uint(r >> 17) & 0xFFFFFFu) * (1.0 / 16777216.0);
+  const float u1 =
+      uintBitsToFloat(0x3F800000u | uint(r >> 41)) - 0.9999999403953552f;
+  const float theta = float(uint(r >> 17) & 0xFFFFFFu) * 3.7450702e-7f;
   const float radius = sqrt(-1.38629436f * log2(u1));
-  const float theta = 6.2831853f * u2;
-  return packHalf2x16(vec2(radius * cos(theta), radius * sin(theta)));
+  return packHalf2x16(radius * vec2(cos(theta), sin(theta)));
 }
 void main() {
   const uint gid = gl_GlobalInvocationID.x;
   if (gid >= pc.num_uvec4)
     return;
   const uint64_t GAMMA = 0x9E3779B97F4A7C15UL;
-  uint64_t state = pc.seed + ((uint64_t(gid) << 2) | 1UL) * GAMMA;
+  const uint64_t GAMMA_X4 = GAMMA << 2;
+  uint64_t state = (pc.seed + GAMMA) + uint64_t(gid) * GAMMA_X4;
   uvec4 res;
   res.x = box_muller_pair(splitmix64(state));
   state += GAMMA;
