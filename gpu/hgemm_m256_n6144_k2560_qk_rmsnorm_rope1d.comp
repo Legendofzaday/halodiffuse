@@ -6,13 +6,10 @@
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
-const uint TILE_M = 16u;
-const uint TILE_N = 16u;
-const uint TILE_K = 16u;
-#define MatA coopmat<float16_t, gl_ScopeSubgroup, TILE_M, TILE_K, gl_MatrixUseB>
-#define MatB coopmat<float16_t, gl_ScopeSubgroup, TILE_K, TILE_N, gl_MatrixUseA>
+#define MatA coopmat<float16_t, gl_ScopeSubgroup, 16u, 16u, gl_MatrixUseB>
+#define MatB coopmat<float16_t, gl_ScopeSubgroup, 16u, 16u, gl_MatrixUseA>
 #define MatAcc                                                                 \
-  coopmat<float, gl_ScopeSubgroup, TILE_M, TILE_N, gl_MatrixUseAccumulator>
+  coopmat<float, gl_ScopeSubgroup, 16u, 16u, gl_MatrixUseAccumulator>
 #define UNPACK_MAT_U2(dst, u0, u1, u2, u3)                                     \
   do {                                                                         \
     const f16vec2 _p0 = unpackFloat2x16((u0).x);                               \
