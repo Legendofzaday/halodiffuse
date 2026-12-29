@@ -2,9 +2,7 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
-
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
-
 layout(std430, set = 0, binding = 0) readonly restrict buffer DataU4 {
   uvec4 data_u4[];
 };
@@ -12,50 +10,42 @@ layout(std430, set = 0, binding = 1) readonly restrict buffer GammaU4 {
   uvec4 gamma_u4[];
 };
 layout(std430, set = 0, binding = 2) restrict buffer ResU4 { uvec4 res_u4[]; };
-
 void main() {
   const uint tid = gl_LocalInvocationID.x;
   const uint row_lo = gl_WorkGroupID.x * 480u + tid;
   const uint row_hi = row_lo + 256u;
   const uint g_hi = tid + 256u;
   const bool has_tail = tid < 32u;
-
   uvec4 d_tail, g_tail, r_tail;
   if (has_tail) {
     d_tail = data_u4[row_hi + 192u];
     g_tail = gamma_u4[g_hi + 192u];
     r_tail = res_u4[row_hi + 192u];
   }
-
   uvec4 d_raw[7];
   uvec4 g_raw[7];
   uvec4 r_raw[7];
-
   [[unroll]] for (uint i = 0u; i < 4u; ++i) {
     d_raw[i] = data_u4[row_lo + (i << 6u)];
   }
   [[unroll]] for (uint i = 0u; i < 3u; ++i) {
     d_raw[i + 4u] = data_u4[row_hi + (i << 6u)];
   }
-
   [[unroll]] for (uint i = 0u; i < 4u; ++i) {
     g_raw[i] = gamma_u4[tid + (i << 6u)];
   }
   [[unroll]] for (uint i = 0u; i < 3u; ++i) {
     g_raw[i + 4u] = gamma_u4[g_hi + (i << 6u)];
   }
-
   [[unroll]] for (uint i = 0u; i < 4u; ++i) {
     r_raw[i] = res_u4[row_lo + (i << 6u)];
   }
   [[unroll]] for (uint i = 0u; i < 3u; ++i) {
     r_raw[i + 4u] = res_u4[row_hi + (i << 6u)];
   }
-
   vec4 acc = vec4(0.0f);
   vec4 dg_lo[7];
   vec4 dg_hi[7];
-
   [[unroll]] for (uint i = 0u; i < 7u; ++i) {
     const vec2 a = unpackHalf2x16(d_raw[i].x);
     const vec2 b = unpackHalf2x16(d_raw[i].y);
@@ -70,7 +60,6 @@ void main() {
     dg_hi[i] =
         vec4(c * unpackHalf2x16(g_raw[i].z), d * unpackHalf2x16(g_raw[i].w));
   }
-
   vec4 dg_tail_lo;
   vec4 dg_tail_hi;
   if (has_tail) {
@@ -87,10 +76,8 @@ void main() {
     dg_tail_hi =
         vec4(c * unpackHalf2x16(g_tail.z), d * unpackHalf2x16(g_tail.w));
   }
-
   const float block_total = subgroupAdd((acc.x + acc.y) + (acc.z + acc.w));
   const vec4 rstd4 = vec4(inversesqrt(fma(block_total, 0.000260417f, 1e-6)));
-
   [[unroll]] for (uint i = 0u; i < 4u; ++i) {
     const vec4 r_lo =
         vec4(unpackHalf2x16(r_raw[i].x), unpackHalf2x16(r_raw[i].y));
