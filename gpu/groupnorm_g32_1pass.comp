@@ -1,0 +1,73 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+  uint c_mask;
+  uint g_shift;
+  float inv_n;
+}
+pc;
+
+layout(std430, set = 0, binding = 0) readonly restrict buffer In {
+  uvec4 buffer_in[];
+};
+layout(std430, set = 0, binding = 1) readonly restrict buffer GnStats {
+  vec2 gn_stats[32];
+};
+layout(std430, set = 0, binding = 2) readonly restrict buffer Gamma {
+  uvec4 buffer_gamma[];
+};
+layout(std430, set = 0, binding = 3) readonly restrict buffer Beta {
+  uvec4 buffer_beta[];
+};
+layout(std430, set = 0, binding = 4) writeonly restrict buffer Out {
+  uvec4 buffer_out[];
+};
+
+void main() {
+  const uint tid = gl_LocalInvocationID.x;
+  const uint c_u4 = tid & pc.c_mask;
+  const uint g_lo = (c_u4 << 1u) >> pc.g_shift;
+  const uint g_hi = ((c_u4 << 1u) | 1u) >> pc.g_shift;
+
+  const float inv_n = pc.inv_n;
+
+  const vec2 st_lo = gn_stats[g_lo];
+  const float mean_lo = st_lo.x * inv_n;
+  const float var_lo = max(fma(st_lo.y, inv_n, -(mean_lo * mean_lo)), 0.0f);
+  const vec2 rstd_lo = vec2(inversesqrt(var_lo + 1e-6f));
+  const vec2 neg_mean_lo = vec2(-mean_lo);
+
+  const vec2 st_hi = gn_stats[g_hi];
+  const float mean_hi = st_hi.x * inv_n;
+  const float var_hi = max(fma(st_hi.y, inv_n, -(mean_hi * mean_hi)), 0.0f);
+  const vec2 rstd_hi = vec2(inversesqrt(var_hi + 1e-6f));
+  const vec2 neg_mean_hi = vec2(-mean_hi);
+
+  const uvec4 g_raw = buffer_gamma[c_u4];
+  const uvec4 b_raw = buffer_beta[c_u4];
+
+  const vec2 s0 = rstd_lo * unpackHalf2x16(g_raw.x);
+  const vec2 s1 = rstd_lo * unpackHalf2x16(g_raw.y);
+  const vec2 s2 = rstd_hi * unpackHalf2x16(g_raw.z);
+  const vec2 s3 = rstd_hi * unpackHalf2x16(g_raw.w);
+
+  const vec2 b0 = fma(neg_mean_lo, s0, unpackHalf2x16(b_raw.x));
+  const vec2 b1 = fma(neg_mean_lo, s1, unpackHalf2x16(b_raw.y));
+  const vec2 b2 = fma(neg_mean_hi, s2, unpackHalf2x16(b_raw.z));
+  const vec2 b3 = fma(neg_mean_hi, s3, unpackHalf2x16(b_raw.w));
+
+  const uint base = (gl_WorkGroupID.x << 8u) + tid;
+  uvec4 raw[4];
+  [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+    raw[i] = buffer_in[base + (i << 6u)];
+  }
+  [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+    buffer_out[base + (i << 6u)] =
+        uvec4(packHalf2x16(fma(unpackHalf2x16(raw[i].x), s0, b0)),
+              packHalf2x16(fma(unpackHalf2x16(raw[i].y), s1, b1)),
+              packHalf2x16(fma(unpackHalf2x16(raw[i].z), s2, b2)),
+              packHalf2x16(fma(unpackHalf2x16(raw[i].w), s3, b3)));
+  }
+}
