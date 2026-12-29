@@ -1,9 +1,7 @@
 #version 460
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
-
 layout(push_constant) uniform PushConstants { float dt; }
 pc;
-
 layout(std430, set = 0, binding = 0) readonly restrict buffer V {
   uvec4 buffer_v[];
 };
@@ -13,15 +11,12 @@ layout(std430, set = 0, binding = 1) readonly restrict buffer X {
 layout(std430, set = 0, binding = 2) writeonly restrict buffer Out {
   uvec4 buffer_out[];
 };
-
 const vec2 INV_VAE_SCALE = vec2(2.769315979f);
 const vec2 VAE_SHIFT = vec2(0.1159f);
-
 void main() {
   const uint idx = (gl_WorkGroupID.x << 7u) + gl_LocalInvocationID.x;
   const uvec4 v_raw = buffer_v[idx];
   const uvec4 x_raw = buffer_x[idx];
-
   const vec2 dt_v = vec2(pc.dt);
   const vec2 y0 =
       fma(fma(unpackHalf2x16(v_raw.x), dt_v, unpackHalf2x16(x_raw.x)),
@@ -35,12 +30,10 @@ void main() {
   const vec2 y3 =
       fma(fma(unpackHalf2x16(v_raw.w), dt_v, unpackHalf2x16(x_raw.w)),
           INV_VAE_SCALE, VAE_SHIFT);
-
   const uint patch_idx = idx >> 3u;
   const uint out_y = ((patch_idx >> 6u) << 1u) | ((idx >> 2u) & 1u);
   const uint out_x = ((patch_idx & 63u) << 1u) | ((idx >> 1u) & 1u);
   const uint c_half = idx & 1u;
-
   const uint out_idx = (out_y << 8u) + (out_x << 1u) + c_half;
   buffer_out[out_idx] = uvec4(packHalf2x16(y0), packHalf2x16(y1),
                               packHalf2x16(y2), packHalf2x16(y3));
