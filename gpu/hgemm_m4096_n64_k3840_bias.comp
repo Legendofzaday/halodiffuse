@@ -6,15 +6,15 @@
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_basic : require
 
-// RDNA3 / RDNA3.5 (GFX1151) Wave32 16x16x16 WMMA:
-//   coopMatMulAdd(B_frag[MatrixUseA], A_frag[MatrixUseB], C_acc)
-// computes C_acc[i, j] += sum_k B_frag[i, k] * A_frag[k, j], where:
-//   - lane (t & 15) owns column j (= M-row) of C_acc
-//   - lanes  0..15 hold even i = 0,2,4,6,8,10,12,14 in C_acc[0..7]
-//   - lanes 16..31 hold odd  i = 1,3,5,7,9,11,13,15 in C_acc[0..7]
-// Reading raw [N, K] B from LDS via perm_row = ((lane_row & 1) << 3) | (lane_row >> 1)
-// maps C_acc[0..7] directly to contiguous N-channels 0..7 (lanes 0..15) and
-// 8..15 (lanes 16..31) with zero offline weight packing or output permutation.
+
+
+
+
+
+
+
+
+
 #define MatA coopmat<float16_t, gl_ScopeSubgroup, 16u, 16u, gl_MatrixUseB>
 #define MatB coopmat<float16_t, gl_ScopeSubgroup, 16u, 16u, gl_MatrixUseA>
 #define MatAcc                                                                 \
@@ -74,20 +74,20 @@
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly restrict buffer A {
-  uvec4 buffer_a[]; // [4096, 3840] row-major FP16 (480 uvec4/row)
+  uvec4 buffer_a[]; 
 };
 layout(std430, set = 0, binding = 1) readonly restrict buffer B {
-  uvec4 buffer_b[]; // [64, 3840] raw HF row-major FP16 (480 uvec4/row)
+  uvec4 buffer_b[]; 
 };
 layout(std430, set = 0, binding = 2) readonly restrict buffer Bias {
-  uvec4 buffer_bias[]; // [64] raw FP16 (8 uvec4)
+  uvec4 buffer_bias[]; 
 };
 layout(std430, set = 0, binding = 3) writeonly restrict buffer C {
-  uvec4 buffer_c[]; // [4096, 64] row-major FP16 (8 uvec4/row)
+  uvec4 buffer_c[]; 
 };
 
-// smem[0..1023]    : A tile [64, 64] FP16 = 64 rows x 16 uvec2 (8 KB)
-// smem[1024..2047] : B tile [64, 64] FP16 = 64 rows x 16 uvec2 (8 KB)
+
+
 shared uvec2 smem[2048];
 
 void main() {
@@ -96,22 +96,22 @@ void main() {
   const uint lane_id = gl_SubgroupInvocationID;
   const uint lane_row = lane_id & 15u;
 
-  const uint block_row = gl_WorkGroupID.x << 6u; // 64 rows of M per WG
+  const uint block_row = gl_WorkGroupID.x << 6u; 
 
-  // Cooperative 128-bit loads: 16 rows x 8 uvec4 (128B cache line/row) per step
-  const uint load_r0 = tid >> 3u; // 0..15
-  const uint load_c = tid & 7u;   // 0..7 (64 FP16 = 1 K-tile)
+  
+  const uint load_r0 = tid >> 3u; 
+  const uint load_c = tid & 7u;   
 
   uint a_idx = 480u * (block_row + load_r0) + load_c;
   uint b_idx = 480u * load_r0 + load_c;
 
-  // Bank-conflict-free XOR swizzle for 32-bank LDS (16 uvec2 per 128B row)
+  
   const uint w_c0 =
       ((load_c ^ (load_r0 & 7u)) << 1u) | ((load_r0 ^ (load_r0 >> 3u)) & 1u);
   const uint w_idx0 = (load_r0 << 4u) + w_c0;
   const uint w_idx1 = w_idx0 ^ 1u;
 
-  // Prologue: load K-tile 0 (k = 0..63)
+  
   {
     uvec4 a_init[4];
     uvec4 b_init[4];
@@ -134,16 +134,16 @@ void main() {
   }
   barrier();
 
-  // 2x2 subgroup tiling across 64x64 WG tile (each Wave32 computes 32x32)
-  const uint sg_m = sg_id >> 1u; // 0..1 -> M rows [0..31], [32..63]
-  const uint sg_n = sg_id & 1u;  // 0..1 -> N cols [0..31], [32..63]
+  
+  const uint sg_m = sg_id >> 1u; 
+  const uint sg_n = sg_id & 1u;  
 
   const uint a_row_base = (sg_m << 5u) + lane_row;
   const uint a_read_row_off = a_row_base << 4u;
   const uint a_r_lo3 = lane_row & 7u;
   const uint a_r_bit0 = (lane_row ^ (lane_row >> 3u)) & 1u;
 
-  // Inverse WMMA row permutation on B LDS reads -> natural contiguous N output
+  
   const uint perm_row = ((lane_row & 1u) << 3u) | (lane_row >> 1u);
   const uint b_read_row_off = 1024u + (((sg_n << 5u) + perm_row) << 4u);
   const uint b_r_lo3 = lane_row >> 1u;
@@ -156,7 +156,7 @@ void main() {
     [[unroll]] for (uint l = 0u; l < 2u; ++l) { c_frag[e][l] = MatAcc(0.0); }
   }
 
-  // Software-pipelined K-loop: 59 prefetched tiles (k = 64..3839)
+  
   for (uint i = 0u; i < 59u; ++i) {
     a_idx += 8u;
     b_idx += 8u;
@@ -186,10 +186,10 @@ void main() {
     barrier();
   }
 
-  // Final K-tile compute (k = 3776..3839)
+  
   COMPUTE_K_TILE();
 
-  // Epilogue: FP32 bias add + coalesced 128-bit FP16 stores to C [4096, 64]
+  
   const uint col_u4_base = (sg_n << 2u) + (lane_id >> 4u);
   const uint row_base = block_row + a_row_base;
 

@@ -6,8 +6,8 @@
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_basic : require
 
-// RDNA3.5 (GFX1151, 8060S) Wave32 16x16x16 FP16 -> FP32 WMMA
-// Computes C^T = W * A^T (i.e. C = A * W^T + bias) with raw [N, K] HF weights.
+
+
 #define MatA coopmat<float16_t, gl_ScopeSubgroup, 16u, 16u, gl_MatrixUseB>
 #define MatB coopmat<float16_t, gl_ScopeSubgroup, 16u, 16u, gl_MatrixUseA>
 #define MatAcc                                                                 \
@@ -41,7 +41,7 @@
     (dst)[15] = _p7.y;                                                         \
   } while (false)
 
-// Uniform WG-level selection of raw HF weight buffer (stride 32 rows = 2048 uvec4)
+
 #define LOAD_W_TILE(dst, base_idx, sel)                                        \
   do {                                                                         \
     if ((sel) == 0u) {                                                         \
@@ -82,66 +82,66 @@
     }                                                                          \
   } while (false)
 
-// 8 Wave32 subgroups per WG (4 along M x 2 along N), tile BM=128, BN=128, BK=64
+
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly restrict buffer A {
-  uvec4 buffer_a[];   // [16384, 512] FP16 -> 16384 x 64 uvec4
+  uvec4 buffer_a[];   
 };
 layout(std430, set = 0, binding = 1) readonly restrict buffer Wq {
-  uvec4 buffer_wq[];  // [512, 512] FP16 -> 512 x 64 uvec4
+  uvec4 buffer_wq[];  
 };
 layout(std430, set = 0, binding = 2) readonly restrict buffer Wk {
-  uvec4 buffer_wk[];  // [512, 512] FP16 -> 512 x 64 uvec4
+  uvec4 buffer_wk[];  
 };
 layout(std430, set = 0, binding = 3) readonly restrict buffer Wv {
-  uvec4 buffer_wv[];  // [512, 512] FP16 -> 512 x 64 uvec4
+  uvec4 buffer_wv[];  
 };
 layout(std430, set = 0, binding = 4) readonly restrict buffer Bq {
-  uvec4 buffer_bq[];  // [512] FP16 -> 64 uvec4
+  uvec4 buffer_bq[];  
 };
 layout(std430, set = 0, binding = 5) readonly restrict buffer Bk {
-  uvec4 buffer_bk[];  // [512] FP16 -> 64 uvec4
+  uvec4 buffer_bk[];  
 };
 layout(std430, set = 0, binding = 6) readonly restrict buffer Bv {
-  uvec4 buffer_bv[];  // [512] FP16 -> 64 uvec4
+  uvec4 buffer_bv[];  
 };
 layout(std430, set = 0, binding = 7) writeonly restrict buffer C {
-  uvec4 buffer_c[];   // [16384, 1536] FP16 -> 16384 x 192 uvec4
+  uvec4 buffer_c[];   
 };
 
-// 32 KB LDS: A [128 x 16 uvec2] = 0..2047, B [128 x 16 uvec2] = 2048..4095
+
 shared uvec2 smem[4096];
 
 void main() {
   const uint tid = gl_LocalInvocationID.x;
-  const uint block_n = gl_WorkGroupID.x;  // 0..11 (N = 1536, BN = 128)
-  const uint block_m = gl_WorkGroupID.y;  // 0..127 (M = 16384, BM = 128)
+  const uint block_n = gl_WorkGroupID.x;  
+  const uint block_m = gl_WorkGroupID.y;  
 
-  // WG-uniform Q/K/V partition selection (zero divergence: 512 / 128 = 4 blocks each)
-  const uint qkv_sel = block_n >> 2u;         // 0 = Q, 1 = K, 2 = V
-  const uint local_block_n = block_n & 3u;    // 0..3 within [512, 512]
-  const uint block_row = block_m << 7u;       // M row start (0..16256)
-  const uint local_n_row = local_block_n << 7u;  // W row start (0, 128, 256, 384)
-  const uint local_col_u4 = local_block_n << 4u; // Bias uvec4 offset (0, 16, 32, 48)
-  const uint out_col_u4 = block_n << 4u;         // C uvec4 offset (0..176)
+  
+  const uint qkv_sel = block_n >> 2u;         
+  const uint local_block_n = block_n & 3u;    
+  const uint block_row = block_m << 7u;       
+  const uint local_n_row = local_block_n << 7u;  
+  const uint local_col_u4 = local_block_n << 4u; 
+  const uint out_col_u4 = block_n << 4u;         
 
-  const uint sg_id = gl_SubgroupID;           // 0..7 (Wave32)
+  const uint sg_id = gl_SubgroupID;           
   const uint lane_row = tid & 15u;
-  const uint load_r0 = tid >> 3u;             // 0..31 (32 rows per pass)
-  const uint load_c = tid & 7u;               // 0..7 (8 uvec4 = 64 FP16 per row)
+  const uint load_r0 = tid >> 3u;             
+  const uint load_c = tid & 7u;               
 
-  // Row stride for both A [16384, 512] and W [512, 512] is 64 uvec4 (<< 6)
+  
   uint a_idx = ((block_row + load_r0) << 6u) + load_c;
   uint b_idx = ((local_n_row + load_r0) << 6u) + load_c;
 
-  // Bank-conflict-free XOR swizzle for LDS writes (invariant across j = 0..3)
+  
   const uint w_c0 =
       ((load_c ^ (load_r0 & 7u)) << 1u) | ((load_r0 ^ (load_r0 >> 3u)) & 1u);
   const uint w_idx0 = (load_r0 << 4u) + w_c0;
   const uint w_idx1 = w_idx0 ^ 1u;
 
-  // Prologue: load K-tile 0 (k = 0..63) into LDS
+  
   {
     uvec4 b_init[4];
     uvec4 a_init[4];
@@ -162,7 +162,7 @@ void main() {
   }
   barrier();
 
-  // Subgroup tile assignment: 4 subgroups along M (32 rows each) x 2 along N (64 cols each)
+  
   const uint sg_m = sg_id >> 1u;
   const uint sg_n = sg_id & 1u;
 
@@ -171,8 +171,8 @@ void main() {
   const uint a_r_lo3 = lane_row & 7u;
   const uint a_r_bit0 = (lane_row ^ (lane_row >> 3u)) & 1u;
 
-  // On-the-fly WMMA row permutation removes offline weight packing:
-  // maps even WMMA rows to N[0..7] (lanes 0..15) and odd WMMA rows to N[8..15] (lanes 16..31)
+  
+  
   const uint perm_row = ((lane_row & 1u) << 3u) | (lane_row >> 1u);
   const uint b_read_row_off = 2048u + (((sg_n << 6u) + perm_row) << 4u);
   const uint b_r_lo3 = lane_row >> 1u;
@@ -187,7 +187,7 @@ void main() {
     }
   }
 
-  // Prefetched K-loop: K = 512, BK = 64 -> 7 prefetched iterations + final tile
+  
   for (uint i = 0u; i < 7u; ++i) {
     a_idx += 8u;
     b_idx += 8u;
@@ -215,10 +215,10 @@ void main() {
     barrier();
   }
 
-  // Final K-tile (k = 448..511)
+  
   COMPUTE_K_TILE();
 
-  // Epilogue: uniform bias load, FP32 bias add, pack to FP16, 128-bit uvec4 stores
+  
   const uint sg_col_off = (sg_n << 3u) + ((tid >> 4u) & 1u);
   const uint bias_col_u4_base = local_col_u4 + sg_col_off;
   const uint out_col_u4_base = out_col_u4 + sg_col_off;
@@ -254,7 +254,7 @@ void main() {
     }
   }
 
-  // Output stride: 1536 FP16 = 192 uvec4; 16-row step (e = 1) = 16 * 192 = 3072 uvec4
+  
   const uint c_base = row_base * 192u + out_col_u4_base;
   const uint c_base_e1 = c_base + 3072u;
   [[unroll]] for (uint l = 0u; l < 4u; ++l) {

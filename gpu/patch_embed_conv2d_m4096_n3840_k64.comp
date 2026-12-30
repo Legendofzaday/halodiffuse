@@ -6,11 +6,11 @@
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_basic : require
 
-// Target: AMD Radeon 8060S (RDNA 3.5 / GFX1151, 40 CU / 20 WGP / 80 SIMD32)
-// Vulkan 1.4 / SPIR-V 1.6, required_subgroup_size = 32
-// GEMM: C[4096, 3840] = A[4096, 64] * B[3840, 64]^T + Bias[3840]
-// Tile: 128x128x64 (single K-tile, no K-loop)
-// Local size: (256, 1, 1) | Dispatch grid: (30, 32, 1)
+
+
+
+
+
 
 #define MatA coopmat<float16_t, gl_ScopeSubgroup, 16u, 16u, gl_MatrixUseB>
 #define MatB coopmat<float16_t, gl_ScopeSubgroup, 16u, 16u, gl_MatrixUseA>
@@ -60,13 +60,13 @@ layout(std430, set = 0, binding = 3) writeonly restrict buffer C {
   uvec4 buffer_c[];
 };
 
-// 32 KB LDS: [0..2047] = A tile (128x64 FP16), [2048..4095] = B tile (128x64 FP16)
+
 shared uvec2 smem[4096];
 
 void main() {
   const uint tid = gl_LocalInvocationID.x;
 
-  // 2x2 snake/Hilbert workgroup swizzle across 32x30 tile grid (M=4096, N=3840)
+  
   const uint block_id = gl_WorkGroupID.y * 30u + gl_WorkGroupID.x;
   const uint s_outer = block_id >> 2u;
   const uint s_inner = block_id & 3u;
@@ -80,17 +80,17 @@ void main() {
   const uint block_m = (s_m << 1u) + local_m;
   const uint block_n = (s_n << 1u) + local_n;
 
-  const uint block_row = block_m << 7u;   // M start row (step 128)
-  const uint block_n_row = block_n << 7u; // B start row / N start col (step 128)
-  const uint block_col_u4 = block_n << 4u; // C/Bias start uvec4 col (step 16)
+  const uint block_row = block_m << 7u;   
+  const uint block_n_row = block_n << 7u; 
+  const uint block_col_u4 = block_n << 4u; 
 
-  // Single K=64 tile load: 256 threads = 32 rows x 8 uvec4 cols (128 B/row)
+  
   const uint load_r0 = tid >> 3u;
   const uint load_c = tid & 7u;
   const uint a_idx = ((block_row + load_r0) << 3u) + load_c;
   const uint b_idx = ((block_n_row + load_r0) << 3u) + load_c;
 
-  // Bank-conflict-free XOR swizzle for 16-lane uvec2 writes & reads
+  
   const uint w_c0 =
       ((load_c ^ (load_r0 & 7u)) << 1u) | ((load_r0 ^ (load_r0 >> 3u)) & 1u);
   const uint w_idx0 = (load_r0 << 4u) + w_c0;
@@ -100,7 +100,7 @@ void main() {
     uvec4 a_init[4];
     uvec4 b_init[4];
 
-    // Batch all 8 coalesced 128-bit global loads before LDS stores
+    
     [[unroll]] for (uint j = 0u; j < 4u; ++j) {
       a_init[j] = buffer_a[a_idx + (j << 8u)];
     }
@@ -121,21 +121,21 @@ void main() {
   }
   barrier();
 
-  // 8 Wave32 subgroups arranged as 4 (M) x 2 (N); each computes 32x64
+  
   const uint sg_id = gl_SubgroupID;
   const uint sg_m = sg_id >> 1u;
   const uint sg_n = sg_id & 1u;
   const uint lane_row = tid & 15u;
 
-  // A LDS read coordinates
+  
   const uint a_row_base = (sg_m << 5u) + lane_row;
   const uint a_read_row_off = a_row_base << 4u;
   const uint a_r_lo3 = lane_row & 7u;
   const uint a_r_bit0 = (lane_row ^ (lane_row >> 3u)) & 1u;
 
-  // B LDS read coordinates with in-register even/odd de-interleave permutation
-  // Maps WMMA accumulator even/odd rows -> contiguous [0..7] (lanes 0..15) and
-  // [8..15] (lanes 16..31) without offline B packing or transpose
+  
+  
+  
   const uint perm_row = ((lane_row & 1u) << 3u) | (lane_row >> 1u);
   const uint b_read_row_off = 2048u + (((sg_n << 6u) + perm_row) << 4u);
   const uint b_r_lo3 = lane_row >> 1u;
@@ -150,7 +150,7 @@ void main() {
     }
   }
 
-  // 4 unrolled WMMA K-steps covering the entire K=64 dimension (no K-loop)
+  
   [[unroll]] for (uint j = 0u; j < 4u; ++j) {
     const uint ac0 = (((j << 1u) ^ a_r_lo3) << 1u) | a_r_bit0;
     const uint ac1 = ((((j << 1u) | 1u) ^ a_r_lo3) << 1u) | a_r_bit0;
@@ -172,7 +172,7 @@ void main() {
     }
   }
 
-  // Epilogue: FP32 bias add + packHalf2x16 + coalesced 128-bit uvec4 stores
+  
   const uint col_u4_base = block_col_u4 + (sg_n << 3u) + ((tid >> 4u) & 1u);
   const uint row_base = block_row + a_row_base;
 
@@ -197,7 +197,7 @@ void main() {
   }
 
   const uint c_base = row_base * 480u + col_u4_base;
-  const uint c_base_e1 = c_base + 7680u; // +16 rows * 480 uvec4/row
+  const uint c_base_e1 = c_base + 7680u; 
   [[unroll]] for (uint l = 0u; l < 4u; ++l) {
     buffer_c[c_base + (l << 1u)] = out_c[0][l];
   }

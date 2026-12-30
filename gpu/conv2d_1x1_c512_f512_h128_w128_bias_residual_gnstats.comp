@@ -82,8 +82,8 @@ layout(std430, set = 0, binding = 4) coherent restrict buffer GnStats {
   vec2 gn_stats[32];
 };
 
-// 32 KB exact: A tile [128, 64] fp16 (0..2047) + B tile [128, 64] fp16 (2048..4095)
-// Reused in epilogue (0..31) for GroupNorm partial reduction so LDS stays at 32 KB.
+
+
 shared uvec2 smem[4096];
 
 void main() {
@@ -91,15 +91,15 @@ void main() {
   const uint sg_id = gl_SubgroupID;
   const uint lane_id = gl_SubgroupInvocationID;
 
-  const uint block_n = gl_WorkGroupID.x; // 0..3   (N = 512, BN = 128)
-  const uint block_m = gl_WorkGroupID.y; // 0..127 (M = 16384, BM = 128)
+  const uint block_n = gl_WorkGroupID.x; 
+  const uint block_m = gl_WorkGroupID.y; 
 
   const uint block_row = block_m << 7u;
   const uint block_col = block_n << 7u;
   const uint block_col_u4 = block_n << 4u;
 
-  // 256 threads load 32 rows x 8 uvec4 (64 fp16) per iteration; 4 iters = 128 rows.
-  // Row stride for A [16384, 512] and raw HF B [512, 512] is 512 fp16 = 64 uvec4 (<< 6u).
+  
+  
   const uint load_r0 = tid >> 3u;
   const uint load_c = tid & 7u;
 
@@ -111,7 +111,7 @@ void main() {
   const uint w_idx0 = (load_r0 << 4u) + w_c0;
   const uint w_idx1 = w_idx0 ^ 1u;
 
-  // Prologue: load K-tile 0 (k = 0..63)
+  
   {
     uvec4 b_init[4];
     uvec4 a_init[4];
@@ -134,9 +134,9 @@ void main() {
   }
   barrier();
 
-  // 8 subgroups arranged as 4 (M) x 2 (N); each subgroup computes 32x64 (2x4 WMMA tiles).
-  const uint sg_m = sg_id >> 1u; // 0..3
-  const uint sg_n = sg_id & 1u;  // 0..1
+  
+  const uint sg_m = sg_id >> 1u; 
+  const uint sg_n = sg_id & 1u;  
   const uint lane_row = lane_id & 15u;
   const uint lane_half = lane_id >> 4u;
 
@@ -145,8 +145,8 @@ void main() {
   const uint a_r_lo3 = lane_row & 7u;
   const uint a_r_bit0 = (lane_row ^ (lane_row >> 3u)) & 1u;
 
-  // Permute B row read on the fly so Wave32 WMMA accumulator outputs contiguous channels:
-  // lanes 0..15 -> channels 0..7, lanes 16..31 -> channels 8..15 (exact 16-ch GN group).
+  
+  
   const uint perm_row = ((lane_row & 1u) << 3u) | (lane_row >> 1u);
   const uint b_read_row_off = 2048u + (((sg_n << 6u) + perm_row) << 4u);
   const uint b_r_lo3 = lane_row >> 1u;
@@ -161,7 +161,7 @@ void main() {
     }
   }
 
-  // Main K-loop: K = 512, BK = 64 -> 7 prefetched iterations + final compute tile
+  
   for (uint i = 0u; i < 7u; ++i) {
     a_idx += 8u;
     b_idx += 8u;
@@ -191,14 +191,14 @@ void main() {
     barrier();
   }
 
-  // Final K-tile (k = 448..511)
+  
   COMPUTE_K_TILE();
 
-  // Epilogue: y = acc + bias + residual (FP32) -> store FP16 uvec4 to C,
-  // and accumulate per-group sum(y) and sum(y*y) via subgroupAdd.
+  
+  
   const uint col_u4_base = block_col_u4 + (sg_n << 3u) + lane_half;
   const uint c_base = ((block_row + a_row_base) << 6u) + col_u4_base;
-  const uint c_base_e1 = c_base + 1024u; // +16 rows * 64 uvec4/row
+  const uint c_base_e1 = c_base + 1024u; 
 
   uvec4 bias_u4[4];
   uvec4 res[2][4];
@@ -241,25 +241,25 @@ void main() {
       s2 += fma(y0, y0, fma(y1, y1, fma(y2, y2, y3 * y3)));
     }
 
-    // All 32 lanes in the subgroup share the exact same 16-channel GN group for fixed l:
-    // lanes 0..15 hold ch 0..7 and lanes 16..31 hold ch 8..15 across 32 spatial positions.
+    
+    
     sg_sum[l] = subgroupAdd(s1.x + s1.y);
     sg_sum_sq[l] = subgroupAdd(s2.x + s2.y);
   }
 
-  // Ensure all subgroups finished reading smem in the final COMPUTE_K_TILE() before reuse.
+  
   barrier();
 
   if (lane_id == 0u) {
     [[unroll]] for (uint l = 0u; l < 4u; ++l) {
-      const uint g_local = (sg_n << 2u) + l; // 0..7 (8 groups per 128-ch N-tile)
+      const uint g_local = (sg_n << 2u) + l; 
       smem[(sg_m << 3u) + g_local] =
           uvec2(floatBitsToUint(sg_sum[l]), floatBitsToUint(sg_sum_sq[l]));
     }
   }
   barrier();
 
-  // Threads 0..7 reduce the 4 sg_m partials per group and emit 1 atomicAdd each for sum & sum_sq.
+  
   if (tid < 8u) {
     const uvec2 v0 = smem[tid];
     const uvec2 v1 = smem[8u + tid];
@@ -273,7 +273,7 @@ void main() {
         (uintBitsToFloat(v0.y) + uintBitsToFloat(v1.y)) +
         (uintBitsToFloat(v2.y) + uintBitsToFloat(v3.y));
 
-    const uint g_global = (block_n << 3u) + tid; // 0..31
+    const uint g_global = (block_n << 3u) + tid; 
     atomicAdd(gn_stats[g_global].x, wg_sum);
     atomicAdd(gn_stats[g_global].y, wg_sum_sq);
   }
