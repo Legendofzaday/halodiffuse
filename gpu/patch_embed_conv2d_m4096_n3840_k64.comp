@@ -52,7 +52,6 @@ layout(std430, set = 0, binding = 3) writeonly restrict buffer C {
 shared uvec2 smem[4096];
 void main() {
   const uint tid = gl_LocalInvocationID.x;
-  
   const uint block_id = gl_WorkGroupID.y * 30u + gl_WorkGroupID.x;
   const uint s_outer = block_id >> 2u;
   const uint s_inner = block_id & 3u;

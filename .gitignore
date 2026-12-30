@@ -1,6 +1,5 @@
 *
 !*/
-!/.github/workflows/shaderfmt.yaml
 !/gpu/*.comp
 !/.gitattributes
 !/.gitignore

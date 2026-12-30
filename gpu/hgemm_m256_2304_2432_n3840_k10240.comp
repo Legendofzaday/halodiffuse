@@ -83,9 +83,6 @@ shared uvec2 smem[4096];
 void main() {
   const uint tid = gl_LocalInvocationID.x;
   const uint sg_id = gl_SubgroupID;
-  
-  
-  
   const uint num_m = gl_NumWorkGroups.y;
   const uint block_id = gl_WorkGroupID.y * 30u + gl_WorkGroupID.x;
   const uint panel_size = num_m * 5u;
@@ -104,7 +101,6 @@ void main() {
   const uint block_row = block_m << 7u;
   const uint block_n_row = block_n << 7u;
   const uint block_col_u4 = block_n << 4u;
-  
   const uint lane_row = tid & 15u;
   const uint base_r = (tid >> 3u) << 2u;
   const uint load_c = tid & 7u;
