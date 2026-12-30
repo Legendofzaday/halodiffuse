@@ -5,12 +5,10 @@
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_basic : require
-
 #define MatA coopmat<float16_t, gl_ScopeSubgroup, 16u, 16u, gl_MatrixUseB>
 #define MatB coopmat<float16_t, gl_ScopeSubgroup, 16u, 16u, gl_MatrixUseA>
 #define MatAcc                                                                 \
   coopmat<float, gl_ScopeSubgroup, 16u, 16u, gl_MatrixUseAccumulator>
-
 #define UNPACK_MAT_U2(dst, u0, u1, u2, u3)                                     \
   do {                                                                         \
     const f16vec2 _p0 = unpackFloat2x16((u0).x);                               \
@@ -38,7 +36,6 @@
     (dst)[14] = _p7.x;                                                         \
     (dst)[15] = _p7.y;                                                         \
   } while (false)
-
 #define COMPUTE_K_TILE()                                                       \
   do {                                                                         \
     [[unroll]] for (uint j = 0u; j < 4u; ++j) {                                \
@@ -62,9 +59,7 @@
       }                                                                        \
     }                                                                          \
   } while (false)
-
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-
 layout(std430, set = 0, binding = 0) readonly restrict buffer A {
   uvec4 buffer_a[];
 };
@@ -77,19 +72,11 @@ layout(std430, set = 0, binding = 2) readonly restrict buffer B1 {
 layout(std430, set = 0, binding = 3) writeonly restrict buffer C {
   uvec4 buffer_c[];
 };
-
-
-
-
-
 shared uvec2 smem[4096];
-
 vec4 silu(const vec4 x) { return x / (1.0f + exp2(x * -1.44269504f)); }
-
 void main() {
   const uint tid = gl_LocalInvocationID.x;
   const uint sg_id = gl_SubgroupID;
-
   
   
   
@@ -103,25 +90,20 @@ void main() {
     block_m = (num_m - 1u) - block_m;
   }
   const uint block_n = (panel_id << 3u) + (in_panel & 7u);
-
   const uint block_row = block_m << 7u;     
   const uint block_n_row = block_n << 6u;   
   const uint block_col_u4 = block_n << 3u;  
-
   const uint lane_row = tid & 15u;
   const uint load_r0 = tid >> 3u;           
   const uint load_c = tid & 7u;             
-
   
   uint a_idx = 480u * (block_row + load_r0) + load_c;
   uint b_idx = 480u * (block_n_row + load_r0) + load_c;
-
   
   const uint w_c0 =
       ((load_c ^ (load_r0 & 7u)) << 1u) | ((load_r0 ^ (load_r0 >> 3u)) & 1u);
   const uint w_idx0 = (load_r0 << 4u) + w_c0;
   const uint w_idx1 = w_idx0 ^ 1u;
-
   
   {
     uvec4 b0_init[2];
@@ -153,27 +135,22 @@ void main() {
     }
   }
   barrier();
-
   
   const uint sg_m = sg_id >> 1u;
   const uint sg_n = sg_id & 1u;
-
   const uint a_row_base = (sg_m << 5u) + lane_row;
   const uint a_read_row_off = a_row_base << 4u;
   const uint a_r_lo3 = lane_row & 7u;
   const uint a_r_bit0 = (lane_row ^ (lane_row >> 3u)) & 1u;
-
   
   
   const uint perm_row = ((lane_row & 1u) << 3u) | (lane_row >> 1u);
   const uint b_read_row_off = 2048u + (((sg_n << 5u) + perm_row) << 4u);
   const uint b_r_lo3 = lane_row >> 1u;
   const uint b_r_bit0 = ((lane_row >> 1u) ^ lane_row) & 1u;
-
   
   const uint c_base = (block_row + a_row_base) * 1280u + block_col_u4 +
                       (sg_n << 2u) + ((tid >> 4u) & 1u);
-
   MatA a_frag[2];
   MatB b_frag;
   MatAcc c_frag[2][4];
@@ -182,12 +159,10 @@ void main() {
       c_frag[e][l] = MatAcc(0.0);
     }
   }
-
   
   for (uint i = 0u; i < 59u; ++i) {
     a_idx += 8u;
     b_idx += 8u;
-
     uvec4 b0_prefetch[2];
     uvec4 b1_prefetch[2];
     uvec4 a_prefetch[4];
@@ -200,10 +175,8 @@ void main() {
     [[unroll]] for (uint j = 0u; j < 4u; ++j) {
       a_prefetch[j] = buffer_a[a_idx + 15360u * j];
     }
-
     COMPUTE_K_TILE();
     barrier();
-
     [[unroll]] for (uint j = 0u; j < 2u; ++j) {
       const uint off = 2048u + (j << 9u);
       smem[w_idx0 + off] = b0_prefetch[j].xy;
@@ -221,10 +194,8 @@ void main() {
     }
     barrier();
   }
-
   
   COMPUTE_K_TILE();
-
   
   uvec4 out_c[2][2];
   [[unroll]] for (uint e = 0u; e < 2u; ++e) {
@@ -239,7 +210,6 @@ void main() {
                           packHalf2x16(o1.xy), packHalf2x16(o1.zw));
     }
   }
-
   const uint c_base_e1 = c_base + 20480u;
   [[unroll]] for (uint l = 0u; l < 2u; ++l) {
     buffer_c[c_base + (l << 1u)] = out_c[0][l];
