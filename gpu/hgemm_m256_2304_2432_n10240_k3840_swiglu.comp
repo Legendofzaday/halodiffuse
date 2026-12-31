@@ -87,12 +87,12 @@ void main() {
     block_m = (num_m - 1u) - block_m;
   }
   const uint block_n = (panel_id << 3u) + (in_panel & 7u);
-  const uint block_row = block_m << 7u;     
-  const uint block_n_row = block_n << 6u;   
-  const uint block_col_u4 = block_n << 3u;  
+  const uint block_row = block_m << 7u;
+  const uint block_n_row = block_n << 6u;
+  const uint block_col_u4 = block_n << 3u;
   const uint lane_row = tid & 15u;
-  const uint load_r0 = tid >> 3u;           
-  const uint load_c = tid & 7u;             
+  const uint load_r0 = tid >> 3u;
+  const uint load_c = tid & 7u;
   uint a_idx = 480u * (block_row + load_r0) + load_c;
   uint b_idx = 480u * (block_n_row + load_r0) + load_c;
   const uint w_c0 =
@@ -145,9 +145,7 @@ void main() {
   MatB b_frag;
   MatAcc c_frag[2][4];
   [[unroll]] for (uint e = 0u; e < 2u; ++e) {
-    [[unroll]] for (uint l = 0u; l < 4u; ++l) {
-      c_frag[e][l] = MatAcc(0.0);
-    }
+    [[unroll]] for (uint l = 0u; l < 4u; ++l) { c_frag[e][l] = MatAcc(0.0); }
   }
   for (uint i = 0u; i < 59u; ++i) {
     a_idx += 8u;

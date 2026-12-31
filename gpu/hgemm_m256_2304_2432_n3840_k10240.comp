@@ -86,7 +86,7 @@ void main() {
   const uint num_m = gl_NumWorkGroups.y;
   const uint block_id = gl_WorkGroupID.y * 30u + gl_WorkGroupID.x;
   const uint panel_size = num_m * 5u;
-  const uint n_panel = block_id / panel_size; 
+  const uint n_panel = block_id / panel_size;
   const uint in_panel = block_id - n_panel * panel_size;
   const uint m_group = in_panel / 20u;
   const uint first_m = m_group << 2u;
@@ -106,8 +106,7 @@ void main() {
   const uint load_c = tid & 7u;
   uint a_idx = (block_row + base_r) * 1280u + load_c;
   uint b_idx = (block_n_row + base_r) * 1280u + load_c;
-  const uint w_c0 =
-      ((load_c ^ (base_r & 4u)) << 1u) | ((base_r >> 3u) & 1u);
+  const uint w_c0 = ((load_c ^ (base_r & 4u)) << 1u) | ((base_r >> 3u) & 1u);
   const uint w_idx0 = (base_r << 4u) + w_c0;
   const uint w_idx1 = w_idx0 ^ 1u;
   {
@@ -162,14 +161,14 @@ void main() {
   const uint c_base_e1 = c_base + 7680u;
   [[unroll]] for (uint l = 0u; l < 4u; ++l) {
     const MatAcc d = c_frag[0][l];
-    buffer_c[c_base + (l << 1u)] = uvec4(
-        packHalf2x16(vec2(d[0], d[1])), packHalf2x16(vec2(d[2], d[3])),
-        packHalf2x16(vec2(d[4], d[5])), packHalf2x16(vec2(d[6], d[7])));
+    buffer_c[c_base + (l << 1u)] =
+        uvec4(packHalf2x16(vec2(d[0], d[1])), packHalf2x16(vec2(d[2], d[3])),
+              packHalf2x16(vec2(d[4], d[5])), packHalf2x16(vec2(d[6], d[7])));
   }
   [[unroll]] for (uint l = 0u; l < 4u; ++l) {
     const MatAcc d = c_frag[1][l];
-    buffer_c[c_base_e1 + (l << 1u)] = uvec4(
-        packHalf2x16(vec2(d[0], d[1])), packHalf2x16(vec2(d[2], d[3])),
-        packHalf2x16(vec2(d[4], d[5])), packHalf2x16(vec2(d[6], d[7])));
+    buffer_c[c_base_e1 + (l << 1u)] =
+        uvec4(packHalf2x16(vec2(d[0], d[1])), packHalf2x16(vec2(d[2], d[3])),
+              packHalf2x16(vec2(d[4], d[5])), packHalf2x16(vec2(d[6], d[7])));
   }
 }

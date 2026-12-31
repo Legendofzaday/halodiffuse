@@ -70,9 +70,7 @@ layout(std430, set = 0, binding = 1) readonly restrict buffer B {
 layout(std430, set = 0, binding = 2) readonly restrict buffer Bias {
   uvec4 buffer_bias[];
 };
-layout(std430, set = 0, binding = 3) restrict buffer C {
-  uvec4 buffer_c[];
-};
+layout(std430, set = 0, binding = 3) restrict buffer C { uvec4 buffer_c[]; };
 layout(std430, set = 0, binding = 4) coherent restrict buffer GnStats {
   vec2 gn_stats[32];
 };
@@ -81,13 +79,11 @@ void main() {
   const uint tid = gl_LocalInvocationID.x;
   const uint sg_id = gl_SubgroupID;
   const uint lane_id = gl_SubgroupInvocationID;
-  const uint block_n = gl_WorkGroupID.x; 
-  const uint block_m = gl_WorkGroupID.y; 
+  const uint block_n = gl_WorkGroupID.x;
+  const uint block_m = gl_WorkGroupID.y;
   const uint block_row = block_m << 7u;
   const uint block_col = block_n << 7u;
   const uint block_col_u4 = block_n << 4u;
-  
-  
   const uint load_r0 = tid >> 3u;
   const uint load_c = tid & 7u;
   uint a_idx = ((block_row + load_r0) << 6u) + load_c;
@@ -96,7 +92,6 @@ void main() {
       ((load_c ^ (load_r0 & 7u)) << 1u) | ((load_r0 ^ (load_r0 >> 3u)) & 1u);
   const uint w_idx0 = (load_r0 << 4u) + w_c0;
   const uint w_idx1 = w_idx0 ^ 1u;
-  
   {
     uvec4 b_init[4];
     uvec4 a_init[4];
@@ -118,17 +113,14 @@ void main() {
     }
   }
   barrier();
-  
-  const uint sg_m = sg_id >> 1u; 
-  const uint sg_n = sg_id & 1u;  
+  const uint sg_m = sg_id >> 1u;
+  const uint sg_n = sg_id & 1u;
   const uint lane_row = lane_id & 15u;
   const uint lane_half = lane_id >> 4u;
   const uint a_row_base = (sg_m << 5u) + lane_row;
   const uint a_read_row_off = a_row_base << 4u;
   const uint a_r_lo3 = lane_row & 7u;
   const uint a_r_bit0 = (lane_row ^ (lane_row >> 3u)) & 1u;
-  
-  
   const uint perm_row = ((lane_row & 1u) << 3u) | (lane_row >> 1u);
   const uint b_read_row_off = 2048u + (((sg_n << 6u) + perm_row) << 4u);
   const uint b_r_lo3 = lane_row >> 1u;
@@ -137,11 +129,8 @@ void main() {
   MatB b_frag;
   MatAcc c_frag[2][4];
   [[unroll]] for (uint e = 0u; e < 2u; ++e) {
-    [[unroll]] for (uint l = 0u; l < 4u; ++l) {
-      c_frag[e][l] = MatAcc(0.0);
-    }
+    [[unroll]] for (uint l = 0u; l < 4u; ++l) { c_frag[e][l] = MatAcc(0.0); }
   }
-  
   for (uint i = 0u; i < 7u; ++i) {
     a_idx += 8u;
     b_idx += 8u;
@@ -167,13 +156,10 @@ void main() {
     }
     barrier();
   }
-  
   COMPUTE_K_TILE();
-  
-  
   const uint col_u4_base = block_col_u4 + (sg_n << 3u) + lane_half;
   const uint c_base = ((block_row + a_row_base) << 6u) + col_u4_base;
-  const uint c_base_e1 = c_base + 1024u; 
+  const uint c_base_e1 = c_base + 1024u;
   uvec4 bias_u4[4];
   uvec4 res[2][4];
   [[unroll]] for (uint l = 0u; l < 4u; ++l) {
@@ -203,39 +189,33 @@ void main() {
       const vec2 y2 = vec2(d[4], d[5]) + b2 + unpackHalf2x16(r.z);
       const vec2 y3 = vec2(d[6], d[7]) + b3 + unpackHalf2x16(r.w);
       buffer_c[((e == 0u) ? c_base : c_base_e1) + (l << 1u)] =
-          uvec4(packHalf2x16(y0), packHalf2x16(y1),
-                packHalf2x16(y2), packHalf2x16(y3));
+          uvec4(packHalf2x16(y0), packHalf2x16(y1), packHalf2x16(y2),
+                packHalf2x16(y3));
       s1 += (y0 + y1) + (y2 + y3);
       s2 += fma(y0, y0, fma(y1, y1, fma(y2, y2, y3 * y3)));
     }
-    
-    
     sg_sum[l] = subgroupAdd(s1.x + s1.y);
     sg_sum_sq[l] = subgroupAdd(s2.x + s2.y);
   }
-  
   barrier();
   if (lane_id == 0u) {
     [[unroll]] for (uint l = 0u; l < 4u; ++l) {
-      const uint g_local = (sg_n << 2u) + l; 
+      const uint g_local = (sg_n << 2u) + l;
       smem[(sg_m << 3u) + g_local] =
           uvec2(floatBitsToUint(sg_sum[l]), floatBitsToUint(sg_sum_sq[l]));
     }
   }
   barrier();
-  
   if (tid < 8u) {
     const uvec2 v0 = smem[tid];
     const uvec2 v1 = smem[8u + tid];
     const uvec2 v2 = smem[16u + tid];
     const uvec2 v3 = smem[24u + tid];
-    const float wg_sum =
-        (uintBitsToFloat(v0.x) + uintBitsToFloat(v1.x)) +
-        (uintBitsToFloat(v2.x) + uintBitsToFloat(v3.x));
-    const float wg_sum_sq =
-        (uintBitsToFloat(v0.y) + uintBitsToFloat(v1.y)) +
-        (uintBitsToFloat(v2.y) + uintBitsToFloat(v3.y));
-    const uint g_global = (block_n << 3u) + tid; 
+    const float wg_sum = (uintBitsToFloat(v0.x) + uintBitsToFloat(v1.x)) +
+                         (uintBitsToFloat(v2.x) + uintBitsToFloat(v3.x));
+    const float wg_sum_sq = (uintBitsToFloat(v0.y) + uintBitsToFloat(v1.y)) +
+                            (uintBitsToFloat(v2.y) + uintBitsToFloat(v3.y));
+    const uint g_global = (block_n << 3u) + tid;
     atomicAdd(gn_stats[g_global].x, wg_sum);
     atomicAdd(gn_stats[g_global].y, wg_sum_sq);
   }

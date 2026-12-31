@@ -64,15 +64,13 @@ void main() {
   const uint local_n = local_m ^ (s_inner & 1u);
   const uint block_m = (s_m << 1u) + local_m;
   const uint block_n = (s_n << 1u) + local_n;
-  const uint block_row = block_m << 7u;   
-  const uint block_n_row = block_n << 7u; 
-  const uint block_col_u4 = block_n << 4u; 
-  
+  const uint block_row = block_m << 7u;
+  const uint block_n_row = block_n << 7u;
+  const uint block_col_u4 = block_n << 4u;
   const uint load_r0 = tid >> 3u;
   const uint load_c = tid & 7u;
   const uint a_idx = ((block_row + load_r0) << 3u) + load_c;
   const uint b_idx = ((block_n_row + load_r0) << 3u) + load_c;
-  
   const uint w_c0 =
       ((load_c ^ (load_r0 & 7u)) << 1u) | ((load_r0 ^ (load_r0 >> 3u)) & 1u);
   const uint w_idx0 = (load_r0 << 4u) + w_c0;
@@ -80,7 +78,6 @@ void main() {
   {
     uvec4 a_init[4];
     uvec4 b_init[4];
-    
     [[unroll]] for (uint j = 0u; j < 4u; ++j) {
       a_init[j] = buffer_a[a_idx + (j << 8u)];
     }
@@ -99,19 +96,14 @@ void main() {
     }
   }
   barrier();
-  
   const uint sg_id = gl_SubgroupID;
   const uint sg_m = sg_id >> 1u;
   const uint sg_n = sg_id & 1u;
   const uint lane_row = tid & 15u;
-  
   const uint a_row_base = (sg_m << 5u) + lane_row;
   const uint a_read_row_off = a_row_base << 4u;
   const uint a_r_lo3 = lane_row & 7u;
   const uint a_r_bit0 = (lane_row ^ (lane_row >> 3u)) & 1u;
-  
-  
-  
   const uint perm_row = ((lane_row & 1u) << 3u) | (lane_row >> 1u);
   const uint b_read_row_off = 2048u + (((sg_n << 6u) + perm_row) << 4u);
   const uint b_r_lo3 = lane_row >> 1u;
@@ -120,11 +112,8 @@ void main() {
   MatB b_frag;
   MatAcc c_frag[2][4];
   [[unroll]] for (uint e = 0u; e < 2u; ++e) {
-    [[unroll]] for (uint l = 0u; l < 4u; ++l) {
-      c_frag[e][l] = MatAcc(0.0);
-    }
+    [[unroll]] for (uint l = 0u; l < 4u; ++l) { c_frag[e][l] = MatAcc(0.0); }
   }
-  
   [[unroll]] for (uint j = 0u; j < 4u; ++j) {
     const uint ac0 = (((j << 1u) ^ a_r_lo3) << 1u) | a_r_bit0;
     const uint ac1 = ((((j << 1u) | 1u) ^ a_r_lo3) << 1u) | a_r_bit0;
@@ -144,7 +133,6 @@ void main() {
       }
     }
   }
-  
   const uint col_u4_base = block_col_u4 + (sg_n << 3u) + ((tid >> 4u) & 1u);
   const uint row_base = block_row + a_row_base;
   uvec4 bias_raw[4];
@@ -166,7 +154,7 @@ void main() {
     }
   }
   const uint c_base = row_base * 480u + col_u4_base;
-  const uint c_base_e1 = c_base + 7680u; 
+  const uint c_base_e1 = c_base + 7680u;
   [[unroll]] for (uint l = 0u; l < 4u; ++l) {
     buffer_c[c_base + (l << 1u)] = out_c[0][l];
   }

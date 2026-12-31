@@ -76,44 +76,44 @@
   } while (false)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(std430, set = 0, binding = 0) readonly restrict buffer A {
-  uvec4 buffer_a[];   
+  uvec4 buffer_a[];
 };
 layout(std430, set = 0, binding = 1) readonly restrict buffer Wq {
-  uvec4 buffer_wq[];  
+  uvec4 buffer_wq[];
 };
 layout(std430, set = 0, binding = 2) readonly restrict buffer Wk {
-  uvec4 buffer_wk[];  
+  uvec4 buffer_wk[];
 };
 layout(std430, set = 0, binding = 3) readonly restrict buffer Wv {
-  uvec4 buffer_wv[];  
+  uvec4 buffer_wv[];
 };
 layout(std430, set = 0, binding = 4) readonly restrict buffer Bq {
-  uvec4 buffer_bq[];  
+  uvec4 buffer_bq[];
 };
 layout(std430, set = 0, binding = 5) readonly restrict buffer Bk {
-  uvec4 buffer_bk[];  
+  uvec4 buffer_bk[];
 };
 layout(std430, set = 0, binding = 6) readonly restrict buffer Bv {
-  uvec4 buffer_bv[];  
+  uvec4 buffer_bv[];
 };
 layout(std430, set = 0, binding = 7) writeonly restrict buffer C {
-  uvec4 buffer_c[];   
+  uvec4 buffer_c[];
 };
 shared uvec2 smem[4096];
 void main() {
   const uint tid = gl_LocalInvocationID.x;
-  const uint block_n = gl_WorkGroupID.x;  
-  const uint block_m = gl_WorkGroupID.y;  
-  const uint qkv_sel = block_n >> 2u;         
-  const uint local_block_n = block_n & 3u;    
-  const uint block_row = block_m << 7u;       
-  const uint local_n_row = local_block_n << 7u;  
-  const uint local_col_u4 = local_block_n << 4u; 
-  const uint out_col_u4 = block_n << 4u;         
-  const uint sg_id = gl_SubgroupID;           
+  const uint block_n = gl_WorkGroupID.x;
+  const uint block_m = gl_WorkGroupID.y;
+  const uint qkv_sel = block_n >> 2u;
+  const uint local_block_n = block_n & 3u;
+  const uint block_row = block_m << 7u;
+  const uint local_n_row = local_block_n << 7u;
+  const uint local_col_u4 = local_block_n << 4u;
+  const uint out_col_u4 = block_n << 4u;
+  const uint sg_id = gl_SubgroupID;
   const uint lane_row = tid & 15u;
-  const uint load_r0 = tid >> 3u;             
-  const uint load_c = tid & 7u;               
+  const uint load_r0 = tid >> 3u;
+  const uint load_c = tid & 7u;
   uint a_idx = ((block_row + load_r0) << 6u) + load_c;
   uint b_idx = ((local_n_row + load_r0) << 6u) + load_c;
   const uint w_c0 =
@@ -153,9 +153,7 @@ void main() {
   MatB b_frag;
   MatAcc c_frag[2][4];
   [[unroll]] for (uint e = 0u; e < 2u; ++e) {
-    [[unroll]] for (uint l = 0u; l < 4u; ++l) {
-      c_frag[e][l] = MatAcc(0.0);
-    }
+    [[unroll]] for (uint l = 0u; l < 4u; ++l) { c_frag[e][l] = MatAcc(0.0); }
   }
   for (uint i = 0u; i < 7u; ++i) {
     a_idx += 8u;
