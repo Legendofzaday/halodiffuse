@@ -1,5 +1,5 @@
 *
 !*/
-!/gpu/*.comp
+!/gpu/*.hip
 !/.gitattributes
 !/.gitignore
